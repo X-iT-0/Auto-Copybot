@@ -1,0 +1,26 @@
+[project]
+name = "wallet-tracker"
+version = "0.1.0"
+description = "Real-time tracker for Polymarket wallets that meet the approved C1-C8 rules"
+requires-python = ">=3.14"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0"]
+
+[tool.setuptools.packages.find]
+include = ["wallet_tracker*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 180
+
+[tool.ruff.lint]
+# same rules as the parent project: pyflakes, pycodestyle errors, import order
+select = ["F", "E", "I"]
+ignore = ["E501", "E731", "E741", "E702"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["wallet_tracker"]

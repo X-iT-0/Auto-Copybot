@@ -1,0 +1,8 @@
+COPY-M0112 job, UI on http://127.0.0.1:8781/m0112  |  12 workers  |  Ctrl+C to stop
+02:32:25  m0112 | active 240/11,247 loaded | training-only 0/210 | 0.0/min err 1 | snapshots 2,133 labelled 1,490 | model v1
+02:33:25  m0112 | active 315/11,247 loaded | training-only 0/210 | 6.4/min err 1 | snapshots 2,600 labelled 1,789 | model v1
+02:34:25  m0112 | active 358/11,247 loaded | training-only 0/210 | 10.8/min err 1 | snapshots 3,058 labelled 2,123 | model v1
+02:35:24  m0112 | active 433/11,247 loaded | training-only 0/210 | 18.5/min err 1 | snapshots 3,687 labelled 2,549 | model v1
+02:36:26  m0112 | active 497/11,247 loaded | training-only 0/210 | 24.9/min err 2 | snapshots 4,098 labelled 2,821 | model v1
+02:37:28  m0112 | active 549/11,247 loaded | training-only 0/210 | 29.7/min err 2 | snapshots 4,516 labelled 3,110 | model v1
+02:38:28  m0112 | active 583/11,247 loaded | training-only 0/210 | 33.4/min err 2 | snapshots 4,758 labelled 3,284 | model v1

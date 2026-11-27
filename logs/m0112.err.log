@@ -1,0 +1,19 @@
+Traceback (most recent call last):
+  File "D:\Taro\Wallet Tracker\wallet_tracker\m0112_job.py", line 334, in process
+    d = self.fetch(wallet, now, active)
+  File "D:\Taro\Wallet Tracker\wallet_tracker\m0112_job.py", line 306, in fetch
+    old = self.store.load(wallet)
+  File "D:\Taro\Wallet Tracker\wallet_tracker\m0112_job.py", line 177, in load
+    r = self.db.execute("SELECT * FROM fills WHERE wallet=?", (wallet,)).fetchone()
+        ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+sqlite3.InterfaceError: bad parameter or other API misuse
+Traceback (most recent call last):
+  File "D:\Taro\Wallet Tracker\wallet_tracker\m0112_job.py", line 339, in process
+    self.snapshots(wallet, d, mk, s, key, now)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "D:\Taro\Wallet Tracker\wallet_tracker\m0112_job.py", line 353, in snapshots
+    have = self.store.snapshot_keys(wallet, key)
+  File "D:\Taro\Wallet Tracker\wallet_tracker\m0112_job.py", line 222, in snapshot_keys
+    return {r[0]: r[1] is not None for r in self.db.execute("SELECT t, label FROM snapshots WHERE wallet=? AND skey=?", (wallet, skey))}
+                                            ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+sqlite3.InterfaceError: bad parameter or other API misuse

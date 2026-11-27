@@ -1,0 +1,32 @@
+/* Signal design system (approved Phase 4 canvas, 25 Nov 2026). */
+:root {
+  --page: #0b0e13;
+  --surface: #12161d;
+  --raised: #1a1f28;
+  --row-hover: #161b23;
+  --line: #262d38;
+  --line-soft: #1c222b;
+
+  --text: #e9edf2;
+  --text-muted: #a3adba;
+  --text-label: #8b95a4;
+
+  --accent: #6ea8ff;
+  --accent-hover: #9cc3ff;
+  --profit: #3fd39a;
+  --loss: #ff7a6b;
+  --pass: #6ea8ff;
+  --fail: #ff9f43;
+
+  --fresh: #5fd4e6;
+  --middle: #f2b64c;
+  --old: #b49cff;
+
+  --font-sans: "Inter Variable", Inter, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, monospace;
+
+  --r-chip: 6px;
+  --r-control: 10px;
+  --r-card: 14px;
+  --control-h: 44px;
+}
