@@ -1,7 +1,8 @@
-/* Signal design system (approved Phase 4 canvas, 25 Nov 2026). */
+/* Signal design system (approved Phase 4 canvas, 25 Nov 2026; refined 30 Nov 2026: soft tints, elevation, status amber). */
 :root {
   --page: #0b0e13;
   --surface: #12161d;
+  --surface-2: #151a22;
   --raised: #1a1f28;
   --row-hover: #161b23;
   --line: #262d38;
@@ -13,10 +14,15 @@
 
   --accent: #6ea8ff;
   --accent-hover: #9cc3ff;
+  --accent-soft: rgba(110, 168, 255, .12);
   --profit: #3fd39a;
+  --profit-soft: rgba(63, 211, 154, .12);
   --loss: #ff7a6b;
+  --loss-soft: rgba(255, 122, 107, .12);
   --pass: #6ea8ff;
   --fail: #ff9f43;
+  --watch: #f2b64c;
+  --watch-soft: rgba(242, 182, 76, .12);
 
   --fresh: #5fd4e6;
   --middle: #f2b64c;
@@ -27,6 +33,7 @@
 
   --r-chip: 6px;
   --r-control: 10px;
-  --r-card: 14px;
+  --r-card: 16px;
   --control-h: 44px;
+  --shadow: 0 1px 0 rgba(255, 255, 255, .03) inset, 0 10px 30px rgba(0, 0, 0, .28);
 }

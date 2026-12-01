@@ -1,9 +1,10 @@
+// The All wallets page: every wallet the tracker has seen, filtered and sorted, 50 per page.
 import { useCallback } from "react";
 import { useSearchParams } from "react-router-dom";
 import FilterPanel from "../components/FilterPanel";
 import { CopyButton, ExternalIcon } from "../components/ui";
 import { profileUrl, useStatus, useWallets } from "../lib/api";
-import { CATEGORY_LABEL, PAGE_SIZE, activeFilterCount, apiQuery } from "../lib/filters";
+import { activeFilterCount, apiQuery, CATEGORY_LABEL, PAGE_SIZE } from "../lib/filters";
 import { ago, compactUsd, count, days, pct, shortAddr } from "../lib/format";
 import type { WalletRow } from "../lib/types";
 

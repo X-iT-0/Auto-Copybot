@@ -5,9 +5,9 @@ from __future__ import annotations
 import pytest
 from fastapi.testclient import TestClient
 
-from wallet_tracker.metrics import WalletMetrics
-from wallet_tracker.server import create_app
-from wallet_tracker.store import Store
+from wallet_tracker.server.app import create_app
+from wallet_tracker.tracker.metrics import WalletMetrics
+from wallet_tracker.tracker.store import Store
 
 NOW = 1_800_000_000
 A, B, C, D = ("0x" + ch * 40 for ch in "abcd")
@@ -30,7 +30,7 @@ def api(tmp_path, monkeypatch):
     s.set_meta("feed", {"watermark": NOW - 5, "polled_at": NOW - 2})
     s.close()
     monkeypatch.setattr("time.time", lambda: NOW)
-    return TestClient(create_app(path))
+    return TestClient(create_app(path, auth=False))
 
 
 def wallets(api, **params) -> list[str]:
@@ -75,3 +75,25 @@ def test_sort_and_paging(api):
     r = api.get("/api/wallets", params={"limit": 1, "offset": 1}).json()
     assert r["total"] == 3 and [w["wallet"] for w in r["rows"]] == [A]
     assert api.get("/api/wallets", params={"sort": "drop table"}).status_code == 400
+
+
+def test_brackets_endpoints(api, tmp_path):
+    import json
+    import sqlite3
+    import zlib
+
+    from wallet_tracker.history.brackets import SCHEMA, overall
+
+    assert api.get(f"/api/brackets/{A}").status_code == 503  # not built yet
+    con = sqlite3.connect(tmp_path / "brackets.db")
+    con.executescript(SCHEMA)
+    data = {"30d": {"2,3": [15, 1000, -150, 10, 5, 0, 1000, 1400]}, "all": {"2,3": [15, 1000, -150, 10, 5, 0, 1000, 1400], "1,0": [5, 20, 30, 2, 3, 0, 20, 400]}}
+    with con:
+        con.execute("INSERT INTO brackets VALUES (?,?,?,?,?,?)", (A, NOW, NOW, 20, -120, zlib.compress(json.dumps(data).encode())))
+    overall(con)
+    con.close()
+    r = api.get(f"/api/brackets/{A.upper().replace('0X', '0x')}").json()
+    assert r["windows"]["30d"]["2,3"][2] == -150 and r["size_bands"][2] == "$10–100" and r["price_bands"][3] == "60–85¢"
+    assert api.get(f"/api/brackets/{B}").status_code == 404
+    o = api.get("/api/brackets-overall").json()
+    assert o["wallets"] == 1 and o["windows"]["all"]["2,3"] == {"sum": [15, 1000, -150, 10, 5, 0, 1000, 1400], "wallets": 1, "leaking": 1}

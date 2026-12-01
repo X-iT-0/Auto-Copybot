@@ -1,5 +1,6 @@
+// The All wallets filter panel: categories and min/max ranges, kept in the page URL so a view can be bookmarked.
 import { useEffect, useId, useRef, useState } from "react";
-import { CATEGORIES, RANGES, parseAmount, selectedCategories, type RangeDef } from "../lib/filters";
+import { CATEGORIES, parseAmount, RANGES, selectedCategories, type RangeDef } from "../lib/filters";
 import { ChevronIcon } from "./ui";
 
 type Update = (changes: Record<string, string | null>) => void;

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import pytest
 
-from wallet_tracker.metrics import CategoryCache, WalletMetrics
-from wallet_tracker.rules import DAY
-from wallet_tracker.store import Store
-from wallet_tracker.tracker import REFRESH_IDLE, REFRESH_ON_TRADE, Tracker
+from wallet_tracker.tracker.engine import REFRESH_IDLE, REFRESH_ON_TRADE, Tracker
+from wallet_tracker.tracker.metrics import CategoryCache, WalletMetrics
+from wallet_tracker.tracker.pnl import DAY
+from wallet_tracker.tracker.store import Store
 
 NOW = 1_800_000_000
 
@@ -172,7 +172,7 @@ def test_stale_metrics_requeued_once_per_version(tracker):
 
 
 def test_curve_drawdown():
-    from wallet_tracker.metrics import curve_drawdown
+    from wallet_tracker.tracker.metrics import curve_drawdown
     pts = [{"realized_pnl": v} for v in (-50, 100, 40, 160, 20, 90)] + [{"realized_pnl": None}]
     assert curve_drawdown(pts) == 140  # peak 160 -> 20
     assert curve_drawdown([{"realized_pnl": -30}]) == 30  # a fall from the starting 0 counts

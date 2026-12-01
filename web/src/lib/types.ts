@@ -1,4 +1,4 @@
-// Shapes returned by wallet_tracker/server.py.
+// Shapes returned by wallet_tracker/server/app.py.
 
 export interface WalletRow {
   wallet: string;
@@ -48,7 +48,7 @@ export interface Status {
   categories: Record<string, string>; // slug -> label
 }
 
-// ---- copy-trading checks (wallet_tracker/copytrade.py)
+// ---- copy-trading checks (wallet_tracker/copycheck/replay.py)
 
 export interface CopySettings {
   ratio: number; // copy 1:ratio of each buy
@@ -114,7 +114,7 @@ export interface CopySettingsResponse {
   limits: Record<keyof CopySettings, [number, number]>;
 }
 
-// ---- COPY-M0112 (wallet_tracker/m0112.py)
+// ---- COPY-M0112 (wallet_tracker/model/m0112.py)
 export type M0112Status = "target" | "watch" | "excluded" | "too_big" | "thin" | "unscored";
 
 export interface M0112Row {
@@ -122,11 +122,25 @@ export interface M0112Row {
   scored_at: number;
   model_version: number | null;
   status: M0112Status;
-  safety: number | null; // 0..100
+  safety: number | null; // since 28 Nov 2026: chance (%) that copying for the next 14 days ends in profit (older models: expected return, %)
+  exp_ret?: number | null; // fraction: typical copy return per $ over the next 14 days
+  usd14?: number | null; // typical copy $ result over the next 14 days at the bankroll
+  rank?: number | null; // chance × typical return: what the Copy list and bots A and B sort by
+  pnl_7?: number | null; // the wallet's own realized PnL, 7 / 30 days
+  pnl_30?: number | null;
+  win_30?: number | null;
+  active_30?: number | null;
+  pos_weeks_4?: number | null; // of the last 4 weeks, how many ended in profit
+  p_safe?: number | null; // 0..100, chance of a safe fortnight (bot c, "Smooth")
+  score_pct?: number | null; // 0..100: the score beats this % of training wallet-fortnights of its style
+  style?: M0112Style | null;
+  pnl_per_volume?: number | null; // own 90d PnL / volume traded
+  own_ret90?: number | null; // fraction
+  win_rate90?: number | null; // fraction
   n: number; // copy ratio 1:n
   n_min: number;
   n_max: number | null;
-  excluded: string[]; // X rules failed
+  excluded: string[]; // hard rules failed
   copy_pnl30: number | null;
   copy_mdd30: number | null;
   own_pnl30: number | null;
@@ -143,9 +157,9 @@ export interface M0112Row {
 export interface M0112Page {
   total: number;
   counts: Partial<Record<M0112Status, number>>;
-  threshold: number;
+  threshold: number; // legacy
   top: number | null; // rank mode: copy the top `top`%
-  cutoff: number | null; // lowest safety factor inside that top
+  cutoff: number | null; // lowest expected return (%) inside that top
   scored: number;
   rows: M0112Row[];
 }
@@ -156,7 +170,26 @@ export interface M0112Rule {
   value: number | null;
   shown: string;
   rule: string;
-  passed: boolean | null;
+  passed: boolean | null; // null = no data, or the rule doesn't apply (information rows always null)
+  hard?: boolean; // false = information only
+}
+
+/** One line of the percentile model (models before 28 Nov 2026). */
+export interface M0112Contribution {
+  name: string;
+  value: number | null;
+  pct: number; // 0..100: share of training snapshots with a lower value
+  weight: number;
+  points: number; // weight × (pct − 50); the lines add up to `score`
+}
+
+/** One reason of the copy model: how much this indicator moved the wallet's chance of profit. */
+export interface M0112Reason {
+  name: string;
+  value: number;
+  pct: number | null; // 0..100: share of training snapshots with a lower value
+  typical: number | null; // the typical (median) training wallet's value
+  effect: number; // percentage points of chance of profit, vs. the same wallet with the typical value
 }
 
 export interface M0112Wallet {
@@ -164,14 +197,20 @@ export interface M0112Wallet {
   scored_at: number;
   model_version: number | null;
   status: M0112Status;
-  safety: number | null;
+  safety: number | null; // expected copy return, %
   exclusions: M0112Rule[];
   ratio: { n: number; n_min: number; n_max: number | null; exposure: number; p10: number | null; copyable: boolean };
   summary: Record<string, number | null>;
   features: Record<string, number | null>;
-  /** every weighted indicator: effect = weight × z, in log-odds from the average wallet; they add up */
-  contributions: { name: string; value: number | null; average?: number; z?: number; weight?: number; effect: number }[];
-  baseline?: number | null; // safety of an average wallet of the same style, 0..100
+  contributions: (M0112Contribution | M0112Reason)[];
+  p_profit?: number | null; // 0..1, chance that copying for the next 14 days ends in profit
+  usd14?: number | null;
+  rank?: number | null;
+  exp_ret?: number | null; // fraction: typical (older models: expected) copy return per $ over the next 14 days
+  score?: number | null; // points, the sum of the contributions
+  score_pct?: number | null; // 0..100
+  p_safe?: number | null; // 0..100
+  baseline?: number | null; // fraction: expected return of an average wallet of this style (score 0)
   style?: M0112Style | null;
   sample: number;
 }
@@ -206,7 +245,74 @@ export interface M0112Group {
   w: number[]; // weights in use: the style's correlations shrunk toward the all-wallet ones
 }
 
+export interface M0112RetFeature {
+  name: string;
+  rho: number;
+  rho_early: number;
+  rho_late: number;
+  kept: boolean;
+  w: number;
+  q: number[];
+}
+
+export interface M0112RetCalib {
+  x: number[];
+  y: number[];
+  raw?: number[];
+  n?: number[];
+  q?: number[];
+}
+
+/** The return model: expected copy return per $ over the next 14 days. */
+export interface M0112RetModel {
+  target: string;
+  slippage: number;
+  features: M0112RetFeature[];
+  groups?: Partial<Record<M0112Style, { n: number; w: number[]; rho: number[]; mean_ret: number; calib: M0112RetCalib }>>;
+  calib: M0112RetCalib;
+  rows: number;
+  mean_ret: number;
+}
+
+export interface M0112RetPick {
+  n: number;
+  ret: number | null; // fraction
+  weeks: number;
+  beat_all: number;
+}
+
+export type M0112RetPickKey = "all" | "top20" | "top5" | "top25" | "eligible" | "eligible_top25" | "eligible_top10";
+
+export interface M0112WalkForwardRet {
+  folds: ({ t: number; train: number; test: number; rho: number } & Partial<Record<M0112RetPickKey, { n: number; ret: number | null }>>)[];
+  summary: Partial<Record<M0112RetPickKey, M0112RetPick>>;
+}
+
+export type M0112GbmPickKey = "all" | "top10" | "top25" | "top50" | "eligible_top25";
+
+export interface M0112GbmPick {
+  n: number;
+  ret: number | null; // fraction
+  win: number | null; // share of picks copied at a profit
+  median_usd: number | null;
+  weeks: number;
+  weeks_up: number;
+}
+
+/** The copy model (28 Nov 2026): chance of profit and typical return, gradient-boosted trees on every indicator. */
+export interface M0112Gbm {
+  names: string[];
+  rows: number;
+  base_win: number;
+  base_ret: number;
+}
+
 export interface M0112Model {
+  gbm?: M0112Gbm | null;
+  walk_forward_gbm?: { folds: ({ t: number; test: number; auc: number | null } & Partial<Record<M0112GbmPickKey, Omit<M0112GbmPick, "weeks" | "weeks_up">>>)[]; summary: Partial<Record<M0112GbmPickKey, M0112GbmPick>>; auc: number | null } | null;
+  ret?: M0112RetModel | null;
+  walk_forward_ret?: M0112WalkForwardRet | null;
+  slippage?: number;
   groups?: Partial<Record<M0112Style, M0112Group>>;
   version: number;
   trained_at: number;
@@ -244,105 +350,18 @@ export interface M0112ModelResponse {
   threshold: number;
 }
 
-// ---- live view (wallet_tracker/live.py)
-export interface LivePosition {
-  token: string;
-  title: string | null;
-  outcome: string | null;
-  size: number | null;
-  avg_price: number | null;
-  cur_price: number | null;
-  value: number | null;
-  pnl: number | null;
-  cost: number | null;
-  end_date: string | null;
-  slug: string | null;
-}
+// ---- paper bots (wallet_tracker/bots/paper.py): a = max return, b = return guarded, c = smooth
+export type BotName = "a" | "b" | "c";
 
-export interface LiveTarget {
-  wallet: string;
-  status: M0112Status | null;
-  safety: number | null;
-  n: number;
-  why: string[]; // "threshold", "top 10%", "pinned"
-  style: string | null;
-  copy_pnl30: number | null;
-  positions: LivePosition[];
-  last_fill: number | null;
-}
-
-export interface CopyEstimate {
-  want_usd?: number;
-  n?: number;
-  skip?: string;
-  cap?: number;
-  filled_usd?: number;
-  unfilled_usd?: number;
-  shares?: number;
-  avg_price?: number | null;
-  vs_theirs?: number | null;
-  best_ask?: number | null;
-  follow?: string;
-}
-
-export interface LiveFill {
-  id: string;
-  seq?: number;
-  tx: string;
-  wallet: string;
-  token: string;
-  side: "BUY" | "SELL";
-  usdc: number;
-  shares: number;
-  fee: number | null;
-  price: number | null;
-  block_ts: number | null;
-  chain_at?: number | null;
-  api_at?: number | null;
-  role: "maker" | "taker" | null;
-  title?: string | null;
-  outcome?: string | null;
-  n?: number;
-  copy?: CopyEstimate;
-}
-
-export interface LiveDelays {
-  chain_median_s: number | null;
-  chain_n: number;
-  api_median_s: number | null;
-  api_n: number;
-}
-
-export interface LiveSnapshot {
-  now: number;
-  settings: CopySettings;
-  top: number;
-  cutoff: number | null;
-  targets: LiveTarget[];
-  fills: LiveFill[];
-  seq: number;
-  delays: LiveDelays;
-  ws: { connected: boolean; tokens: number; messages: number; since: number | null; error: string | null };
-  chain: { block: number | null; polled_at: number | null; error: string | null };
-  api: { polled_at: number | null; error: string | null; round_s: number | null };
-  pins: string[];
-}
-
-export interface LiveTokenView {
-  token: string;
-  title: string | null;
-  outcome: string | null;
-  book: { bids: [number, number][]; asks: [number, number][]; ts: number; best_bid: number | null; best_ask: number | null } | null;
-  tape: { ts: number; price: number; size: number; side: string | null; tx: string | null; target: boolean }[];
-  ver: number;
-}
-
-// ---- paper bot (wallet_tracker/bot.py)
 export interface BotSettings {
-  select: "threshold" | "rank";
   daily_stop: number; // share of bankroll
-  streak_pause: number;
-  early_sell_price: number;
+  streak_pause: number; // 0 = off
+  suggest: number; // how many wallets the model suggests
+  max_trade: number; // share of equity per buy
+  max_market: number; // share of equity in one market
+  reserve: number; // share of equity always kept in cash
+  per_wallet: number;
+  max_ratio: number;
 }
 
 export interface BotPosition {
@@ -373,6 +392,7 @@ export interface BotDecision {
   ratio?: number;
   want?: number;
   trimmed_from?: number | null;
+  trimmed_by?: string | null;
   cap?: number;
   shares?: number;
   usd?: number;
@@ -388,21 +408,64 @@ export interface BotDecision {
   decided_at: number;
 }
 
+/** One wallet's block: everything the bot did with it and what it made or lost. */
 export interface BotWallet {
   wallet: string;
-  selected: boolean;
+  listed: boolean;
   paused: { reason: string; at: number } | null;
   ratio: number | null;
   budget: number | null;
-  safety: number | null;
+  exp_ret: number | null; // typical copy return per $, next 14 days (fraction)
+  p_profit?: number | null; // 0..1, chance the copy ends in profit
+  usd14?: number | null;
+  p_safe: number | null; // 0-100, the old safe-fortnight model
+  style: string | null;
+  excluded: string[]; // hard rules failed in today's model run
+  cash: number | null; // the wallet's own cash on the chain
   exposure: number;
   realized: number;
   unrealized: number;
-  open: number;
+  pnl: number;
+  open_n: number;
+  closed_n: number;
+  won: number;
   streak: number;
+  buys: number;
+  sells: number;
+  skips: number;
+  spent: number;
+  avg_slip: number | null;
+  their_buys: number;
+  under_min: number;
+  copied_share: number | null;
+  under_min_share: number | null;
+  open: BotPosition[];
+  closed: BotPosition[];
+  decisions: BotDecision[];
+}
+
+export interface BotSuggestion {
+  wallet: string;
+  status: string | null;
+  exp_ret: number | null;
+  p_profit?: number | null;
+  usd14?: number | null;
+  p_safe: number | null;
+  style: string | null;
+  win_rate90: number | null;
+  mdd: number | null; // copy drawdown 30d, share of bankroll
+  trades_day: number | null;
+  pnl_per_volume: number | null;
+  copy_pnl30: number | null;
+  n: number | null;
+  listed: boolean;
+  cash: number | null;
 }
 
 export interface BotSnapshot {
+  name: BotName;
+  label: string;
+  description: string;
   mode: "paper";
   settings: BotSettings;
   killed: boolean;
@@ -412,12 +475,93 @@ export interface BotSnapshot {
   realized: number;
   unrealized: number;
   pnl: number;
+  list: string[];
+  suggestions: BotSuggestion[];
   wallets: BotWallet[];
-  open: BotPosition[];
-  closed: BotPosition[];
   decisions: BotDecision[];
   counts: Record<string, number>;
   slippage: { n: number; avg_vs_theirs: number | null; fill_rate: number | null };
   events: { ts: number; kind: string; wallet: string | null; text: string }[];
   equity_curve: { ts: number; equity: number; cash: number; exposure: number }[];
+}
+
+export interface BotsSummary {
+  bots: { name: BotName; label: string; description: string; equity: number; pnl: number; listed: number }[];
+  killed: boolean;
+  my_account?: MyAccount;
+}
+
+/** The user's own Polymarket account (address from .env; public data only, read-only) */
+export interface MyAccount {
+  address: string | null;
+  at?: number;
+  cash?: number | null;
+  open_n?: number | null;
+  open_value?: number | null;
+  pnl?: number | null;
+  fees?: number | null;
+  volume?: number | null;
+  trades?: number | null;
+}
+
+// ---- local sign-in (wallet_tracker/server/auth.py)
+export interface AccountSettings {
+  lock_minutes: number;
+  polymarket_address: string | null;
+}
+
+export interface User {
+  id: number;
+  email: string;
+  name: string;
+  created_at: number;
+  settings: AccountSettings;
+}
+
+export type AuthStateName = "none" | "signed_out" | "locked" | "active";
+
+export interface AuthState {
+  has_account: boolean;
+  state: AuthStateName;
+  user: User | null;
+  lock_s: number | null;
+  idle_s: number | null;
+}
+
+export interface AccountResponse {
+  user: User;
+  polymarket: MyAccount | null; // null when this server has no live process (port 8780)
+}
+
+export interface Recommended extends BotSuggestion {
+  priority: number;
+  rank?: number | null;
+}
+
+export interface RecommendedPage {
+  total: number;
+  rows: Recommended[];
+}
+
+/** One cell of the bet-size x price statistics: [orders, $ in, realized PnL, won, lost, open, $ in settled orders, shares]. */
+export type BracketCell = [number, number, number, number, number, number, number, number];
+/** Cells of one period, keyed "sizeBand,priceBand" (indexes into size_bands / price_bands). */
+export type BracketCells = Record<string, BracketCell>;
+
+export interface BracketBands {
+  size_bands: string[];
+  price_bands: string[];
+  periods: string[];
+  cell: string[];
+}
+
+export interface BracketsWallet extends BracketBands {
+  wallet: string;
+  built_at: number;
+  windows: Record<string, BracketCells>;
+}
+
+export interface BracketsOverall extends BracketBands {
+  wallets: number;
+  windows: Record<string, Record<string, { sum: BracketCell; wallets: number; leaking: number }>>;
 }

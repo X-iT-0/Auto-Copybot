@@ -1,12 +1,19 @@
 [project]
 name = "wallet-tracker"
 version = "0.1.0"
-description = "Real-time tracker for Polymarket wallets that meet the approved C1-C8 rules"
+description = "Find Polymarket wallets worth copy trading, and paper-trade copying them"
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "fastapi>=0.165",        # web API (wallet_tracker/server)
+    "uvicorn>=0.54",         # its HTTP server
+    "numpy>=2.5",            # COPY-M0112 model maths
+    "scikit-learn>=1.9",     # the copy model (gradient-boosted trees)
+    "threadpoolctl>=3.8",    # keeps the model's OpenMP threads in check beside the tracker
+    "websockets>=15",        # Polymarket's market websocket (order books for the paper bots)
+]
 
 [project.optional-dependencies]
-dev = ["pytest==9.2.0"]
+dev = ["pytest==9.2.0", "httpx>=0.28"]  # httpx: FastAPI's TestClient
 
 [tool.setuptools.packages.find]
 include = ["wallet_tracker*"]

@@ -1,4 +1,5 @@
 // Filter model. The page URL holds the filters with the same names the API takes
+
 // (category, <range>_min, <range>_max, sort, desc), plus `page`, so a filtered view can be bookmarked.
 
 export const CATEGORIES: { slug: string; label: string }[] = [

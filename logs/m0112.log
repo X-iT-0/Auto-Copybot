@@ -1,9 +1,0 @@
-COPY-M0112 job, UI on http://127.0.0.1:8781/m0112  |  6 workers  |  Ctrl+C to stop
-02:27:26  m0112 | active 0/11,225 loaded | training-only 0/210 | 0.0/min err 0 | snapshots 0 labelled 0 | model v-
-02:28:24  m0112 | active 0/11,225 loaded | training-only 0/210 | 7.5/min err 0 | snapshots 634 labelled 419 | model v-
-02:29:24  m0112 | active 0/11,225 loaded | training-only 0/210 | 13.1/min err 0 | snapshots 1,109 labelled 740 | model v-
-02:30:25  m0112 | active 0/11,225 loaded | training-only 0/210 | 15.0/min err 0 | snapshots 1,293 labelled 874 | model v-
-02:31:25  m0112 | active 0/11,225 loaded | training-only 0/210 | 19.2/min err 0 | snapshots 1,769 labelled 1,227 | model v-
-COPY-M0112 job, UI on http://127.0.0.1:8781/m0112  |  12 workers  |  Ctrl+C to stop
-02:32:12  COPY-M0112 v1: 1,460 rows, 10 weeks, method corr, walk-forward AUC corr 0.878 ridge 0.877 (1.4 s)
-02:32:13  m0112 | active 227/11,247 loaded | training-only 0/210 | 0.0/min err 0 | snapshots 2,080 labelled 1,460 | model v1

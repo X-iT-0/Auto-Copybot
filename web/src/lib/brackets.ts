@@ -1,0 +1,113 @@
+// Bet size x price statistics: derived numbers per cell, totals, colours and the plain-language summary.
+import type { BracketCell, BracketCells } from "./types";
+
+export const EMPTY: BracketCell = [0, 0, 0, 0, 0, 0, 0, 0];
+export const [ORDERS, USD, PNL, WON, LOST, OPEN, USD_SETTLED, SHARES] = [0, 1, 2, 3, 4, 5, 6, 7];
+
+export type Metric = "pnl" | "edge" | "orders" | "usd" | "leaking";
+export const METRICS: { key: Metric; label: string; overallOnly?: boolean }[] = [
+  { key: "pnl", label: "Realized PnL" },
+  { key: "edge", label: "Edge" },
+  { key: "orders", label: "Orders" },
+  { key: "usd", label: "Money in" },
+  { key: "leaking", label: "Wallets losing", overallOnly: true },
+];
+
+export function add(a: BracketCell, b: BracketCell): BracketCell {
+  return a.map((x, i) => x + b[i]) as BracketCell;
+}
+
+/** Total of the cells matching a filter (a size row, a price column, or everything). */
+export function total(cells: BracketCells, keep: (s: number, p: number) => boolean = () => true): BracketCell {
+  let t = EMPTY;
+  for (const [k, c] of Object.entries(cells)) {
+    const [s, p] = k.split(",").map(Number);
+    if (keep(s, p)) t = add(t, c);
+  }
+  return t;
+}
+
+export interface Derived {
+  orders: number;
+  usd: number;
+  pnl: number;
+  settled: number;
+  won: number;
+  lost: number;
+  open: number;
+  winRate: number | null;
+  avgPrice: number | null;
+  edge: number | null;
+  ret: number | null;
+}
+
+export function derive(c: BracketCell): Derived {
+  const settled = c[WON] + c[LOST];
+  const winRate = settled ? c[WON] / settled : null;
+  const avgPrice = c[SHARES] > 0 ? c[USD] / c[SHARES] : null;
+  return {
+    orders: c[ORDERS], usd: c[USD], pnl: c[PNL], settled, won: c[WON], lost: c[LOST], open: c[OPEN], winRate, avgPrice,
+    edge: winRate !== null && avgPrice !== null ? winRate - avgPrice : null,
+    ret: c[USD_SETTLED] > 0 ? c[PNL] / c[USD_SETTLED] : null,
+  };
+}
+
+export function metricValue(m: Metric, c: BracketCell, leak?: { wallets: number; leaking: number }): number | null {
+  const d = derive(c);
+  if (m === "pnl") return d.settled ? d.pnl : null;
+  if (m === "edge") return d.edge;
+  if (m === "orders") return d.orders || null;
+  if (m === "usd") return d.usd || null;
+  return leak && leak.wallets ? leak.leaking / leak.wallets : null;
+}
+
+// Colours: diverging blue (gain) <-> red (loss) through a neutral gray for PnL and edge; one-hue blue for counts and
+// money; one-hue red for the share of wallets losing in a cell. Validated against the app's dark surface (#12161d).
+const GAIN = "#338ced";
+const LOSS = "#eb6263";
+const MID = "#383838";
+const LOW = "#1a1f28";
+
+export function fill(m: Metric, v: number | null, scale: number): string {
+  if (v === null || !scale) return "transparent";
+  const t = Math.min(1, Math.sqrt(Math.abs(v) / scale));
+  const pc = Math.round(t * 100);
+  if (m === "pnl" || m === "edge") return `color-mix(in oklab, ${v >= 0 ? GAIN : LOSS} ${pc}%, ${MID})`;
+  if (m === "leaking") return `color-mix(in oklab, ${LOSS} ${pc}%, ${LOW})`;
+  return `color-mix(in oklab, ${GAIN} ${pc}%, ${LOW})`;
+}
+
+/** The colour scale: the largest absolute value among the cells (edge is fixed at 25c, the share at 100%). */
+export function scaleOf(m: Metric, values: (number | null)[]): number {
+  if (m === "edge") return 0.25;
+  if (m === "leaking") return 1;
+  return Math.max(0, ...values.map((v) => Math.abs(v ?? 0)));
+}
+
+export const pctTxt = (x: number) => (x > 0 && x < 0.001 ? "<0.1%" : `${(x * 100).toFixed(x < 0.1 ? 1 : 0)}%`);
+
+/** "Of 12,345 orders: 82% at $1–10, ..." and "By price: ...", the shares of orders per band (bands with any orders). */
+export function shares(cells: BracketCells, sizeBands: string[], priceBands: string[]) {
+  const all = total(cells)[ORDERS] || 1;
+  const bySize = sizeBands.map((label, s) => ({ label, share: total(cells, (x) => x === s)[ORDERS] / all })).filter((x) => x.share > 0);
+  const byPrice = priceBands.map((label, p) => ({ label, share: total(cells, (_, y) => y === p)[ORDERS] / all })).filter((x) => x.share > 0);
+  return { bySize, byPrice, text: (xs: { label: string; share: number }[]) => xs.map((x) => `${pctTxt(x.share)} at ${x.label}`).join(", ") };
+}
+
+export interface Ranked {
+  key: string;
+  size: string;
+  price: string;
+  d: Derived;
+}
+
+/** Where the money is made and where it leaks: cells by realized PnL, with at least `minSettled` settled orders. */
+export function bestAndWorst(cells: BracketCells, sizeBands: string[], priceBands: string[], minSettled = 5, n = 3) {
+  const rows: Ranked[] = Object.entries(cells).map(([key, c]) => {
+    const [s, p] = key.split(",").map(Number);
+    return { key, size: sizeBands[s], price: priceBands[p], d: derive(c) };
+  }).filter((r) => r.d.settled >= minSettled);
+  const best = rows.filter((r) => r.d.pnl > 0).sort((a, b) => b.d.pnl - a.d.pnl).slice(0, n);
+  const leaks = rows.filter((r) => r.d.pnl < 0).sort((a, b) => a.d.pnl - b.d.pnl).slice(0, n);
+  return { best, leaks };
+}

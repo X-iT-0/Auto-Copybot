@@ -1,4 +1,7 @@
+// Small shared UI pieces: logo, icons, copy-to-clipboard, wallet link, stat tile, pager.
 import { useState } from "react";
+import { profileUrl } from "../lib/api";
+import { shortAddr } from "../lib/format";
 
 export function Logo() {
   return (
@@ -71,5 +74,42 @@ export function CopyButton({ text, label = "Copy wallet address" }: { text: stri
       {state === "done" ? <CheckIcon /> : <CopyIcon />}
       <span className="sr-only" aria-live="polite">{state === "done" ? "Copied" : state === "failed" ? "Couldn't copy" : ""}</span>
     </button>
+  );
+}
+
+export const PanelIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+    <rect x="1.8" y="2.5" width="12.4" height="11" rx="2" />
+    <path d="M10 2.5v11" />
+  </svg>
+);
+
+export function Pager({ page, pages, onPage }: { page: number; pages: number; onPage: (p: number) => void }) {
+  if (pages <= 1) return null;
+  return (
+    <nav className="pager" aria-label="Pages">
+      <button type="button" className="btn btn-secondary btn-sm" onClick={() => onPage(page - 1)} disabled={page <= 1}>Previous</button>
+      <span className="small mono">Page {page.toLocaleString()} of {pages.toLocaleString()}</span>
+      <button type="button" className="btn btn-secondary btn-sm" onClick={() => onPage(page + 1)} disabled={page >= pages}>Next</button>
+    </nav>
+  );
+}
+
+export function Tile({ label, value, sub, cls = "", big = false }: { label: string; value: string; sub?: string; cls?: string; big?: boolean }) {
+  return (
+    <div className={`tile${big ? " tile-hero" : ""}`}>
+      <span className="tile-label">{label}</span>
+      <span className={`tile-value mono ${cls}`}>{value}</span>
+      {sub && <span className="small muted">{sub}</span>}
+    </div>
+  );
+}
+
+export function WalletLink({ wallet }: { wallet: string }) {
+  return (
+    <span className="wallet-cell">
+      <a href={profileUrl(wallet)} target="_blank" rel="noopener noreferrer" className="addr mono">{shortAddr(wallet)}<ExternalIcon /></a>
+      <CopyButton text={wallet} />
+    </span>
   );
 }

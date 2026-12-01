@@ -1,6 +1,12 @@
+# local data and run output (databases, logs, proxy): never committed
 data/
+logs/
+.env
+
+# build output and caches
+web/dist/
+dist/
+node_modules/
 __pycache__/
 .pytest_cache/
-node_modules/
-dist/
-web/dist/
+.ruff_cache/

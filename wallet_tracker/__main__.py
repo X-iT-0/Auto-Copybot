@@ -1,65 +1,31 @@
-"""Command line.
+"""Command line: python -m wallet_tracker <command>. The everyday set is `up` and `live` (see README, "Run it").
 
-    python -m wallet_tracker up    [--port 8780] [--duration S]           tracker + web UI in one process
-    python -m wallet_tracker run   [--seed] [--duration S] [--workers N]   live tracker (Ctrl+C to stop)
-    python -m wallet_tracker serve [--port 8780]                          API + web UI
-    python -m wallet_tracker list  [--limit N]                             top wallets by PnL
-    python -m wallet_tracker copy  <wallet> ... [--json]                   copy-trading checklist, run now
-    python -m wallet_tracker score <wallet> ... [--full] [--json]          score wallets once
-    python -m wallet_tracker m0112 [--port 8781] [--workers 6]           COPY-M0112 model job (+ web UI), beside the tracker
-    python -m wallet_tracker live  [--port 8781]                         live view of the target wallets, paper bot (+ web UI)
-    python -m wallet_tracker bot --kill | --unkill                       paper bot kill switch
+    up       [--port 8780]                         tracker + web UI in one process
+    live     [--port 8781]                         live engine + the three paper bots (+ web UI)
+    m0112    --shard I/N [--workers 8] [--port 0]  COPY-M0112 model job beside the tracker (one process per shard)
+    run      [--seed] [--workers N]                tracker only;  serve [--port 8780]: web UI and API only
+    list     [--limit N]                           top wallets by PnL, in the terminal
+    copy     <wallet> ... [--json]                 the 33 copy checks for a wallet, run now
+    bot      --kill | --unkill                     paper bots' kill switch
+    account  [--reset]                             the web UI's sign-in account (--reset: forgotten password)
+    universe [--history]                           plan v2 stage 0: every wallet that ever traded, their whole histories
+    timeline [--procs 6]                           plan v2 stage 1: timelines and current phase
+    strategy [--procs 8]                           plan v2 stage 2: strategy profile of the stage-1 candidates
+    resolutions [--procs 12]                       market resolutions from every loaded wallet's redeems
+    brackets [--procs 12]                          per-wallet stats by bet size x price, 1d..all
 """
 
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 import sys
-import time
 from pathlib import Path
 
-from .api import Client
-from .history import load_and_score
-from .rules import RULE_LABELS
-from .store import Store
-from .tracker import Tracker
-
-
-def cmd_score(args: argparse.Namespace) -> int:
-    client = Client()
-    out = []
-    for w in args.wallets:
-        t0 = time.time()
-        calls0 = client.calls
-        h, ev = load_and_score(client, w, early_exit=not args.full)
-        info = {
-            "wallet": ev.wallet,
-            "qualifies": ev.qualifies,
-            "group": ev.group,
-            "complete": ev.complete,
-            "age_days": ev.age_days,
-            "closed_positions": len(h.closed),
-            "fills_loaded": len(h.fills),
-            "api_calls": client.calls - calls0,
-            "seconds": round(time.time() - t0, 1),
-            "rules": {k: dataclasses.asdict(r) for k, r in ev.results.items()},
-        }
-        out.append(info)
-        if not args.json:
-            verdict = f"QUALIFIES ({ev.group})" if ev.qualifies else ("fails" if ev.failed else "incomplete")
-            print(f"\n{ev.wallet}  {verdict}  age {ev.age_days} d, {len(h.closed)} closed, {info['api_calls']} calls, {info['seconds']} s")
-            for k, r in ev.results.items():
-                print(f"  {'PASS' if r.passed else 'FAIL'}  {k:<4} {RULE_LABELS[k]:<46} {r.value!s:<12} {r.detail}")
-            if not ev.complete:
-                print("  (stopped at the first failed stage; use --full for every rule)")
-    if args.json:
-        json.dump(out, sys.stdout, indent=1)
-    return 0
-
-
-DEFAULT_DB = Path(__file__).resolve().parent.parent / "data" / "tracker.db"
+from .paths import DEFAULT_DB
+from .polymarket.client import Client
+from .tracker.engine import Tracker
+from .tracker.store import Store
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -88,7 +54,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 def cmd_copy(args: argparse.Namespace) -> int:
     """Run the copy-trading check now for the given wallets, with the settings saved in the dashboard."""
-    from .copytrade import MarketCache, check_wallet
+    from .copycheck.replay import MarketCache, check_wallet
 
     sys.stdout.reconfigure(encoding="utf-8")  # the checklist uses ≥, ¢ and ×
     store = Store(args.db)
@@ -110,7 +76,7 @@ def cmd_copy(args: argparse.Namespace) -> int:
 
 
 def _check_ui() -> None:
-    from .server import WEB_DIST
+    from .paths import WEB_DIST
 
     if not (WEB_DIST / "index.html").exists():
         print("note: the web UI is not built, so only the API is served. Build it with: cd web && npm install && npm run build", flush=True)
@@ -119,7 +85,7 @@ def _check_ui() -> None:
 def cmd_serve(args: argparse.Namespace) -> int:
     import uvicorn
 
-    from .server import create_app
+    from .server.app import create_app
 
     _check_ui()
     print(f"Wallet Tracker UI on http://{args.host}:{args.port}  (db {args.db})", flush=True)
@@ -133,7 +99,7 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     import uvicorn
 
-    from .server import create_app
+    from .server.app import create_app
 
     _check_ui()
     store = Store(args.db)
@@ -154,12 +120,17 @@ def cmd_m0112(args: argparse.Namespace) -> int:
     """COPY-M0112 job beside a running tracker: loads fills, learns weights, scores; serves the UI on its own port."""
     import threading
 
-    from .m0112_job import Job, ModelStore
+    from .model.job import Job, ModelStore
 
     sys.stdout.reconfigure(encoding="utf-8")
     store = ModelStore(args.db.parent / "m0112.db", args.db)
     shard, shards = (int(x) for x in args.shard.split("/"))
     job = Job(store, workers=args.workers, shard=shard, shards=shards)
+    if args.rebuild:
+        from .model.job import rebuild
+
+        rebuild(store, args.rebuild)
+        return 0
     if args.train:
         print("trained" if job.maybe_train(force=True) else "not enough labelled snapshots yet", flush=True)
         return 0
@@ -167,7 +138,7 @@ def cmd_m0112(args: argparse.Namespace) -> int:
     if args.port:
         import uvicorn
 
-        from .server import create_app
+        from .server.app import create_app
 
         _check_ui()
         server = uvicorn.Server(uvicorn.Config(create_app(args.db), host=args.host, port=args.port, log_level="warning"))
@@ -187,16 +158,17 @@ def cmd_live(args: argparse.Namespace) -> int:
     """Live, read-only view of the COPY-M0112 target wallets (stage 2), with the web UI."""
     import uvicorn
 
-    from .live import Live
-    from .server import create_app
+    from .bots.live import Live
+    from .server.app import create_app
 
     _check_ui()
-    from .bot import PaperBot
+    from .bots.paper import NAMES, PaperBot
 
-    live = Live(args.db.parent, top=args.top)
+    live = Live(args.db.parent)
     live.refresh_targets()
-    live.bot = PaperBot(live, args.db.parent)
-    live.bot.start()
+    live.bots = {n: PaperBot(live, args.db.parent, n) for n in NAMES}
+    for b in live.bots.values():
+        b.start()
     live.start()
     print(f"COPY-M0112 live view on http://{args.host}:{args.port}/live  |  Ctrl+C to stop", flush=True)
     uvicorn.run(create_app(args.db, live=live), host=args.host, port=args.port, log_level="warning")
@@ -206,10 +178,100 @@ def cmd_live(args: argparse.Namespace) -> int:
 
 def cmd_bot(args: argparse.Namespace) -> int:
     """Kill switch for the paper bot from the command line (the bot itself runs in `live`)."""
-    from .bot import set_kill
+    from .bots.paper import set_kill
 
     set_kill(args.db.parent, args.kill)
     print(f"kill switch {'ON: the bot places no new orders' if args.kill else 'off'}")
+    return 0
+
+
+def cmd_account(args: argparse.Namespace) -> int:
+    from .server.auth import AuthStore
+
+    store = AuthStore(args.db.parent / "auth.db")
+    try:
+        if args.reset:
+            n = store.delete_all()
+            print(f"deleted {n} account(s) and every session: open the web UI to create a new one", flush=True)
+        else:
+            row = store.db.execute("SELECT email, name, created_at FROM users ORDER BY id LIMIT 1").fetchone()
+            print(f"account: {row['name']} <{row['email']}>" if row else "no account yet: open the web UI to create one", flush=True)
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_universe(args: argparse.Namespace) -> int:
+    """Stage 0 of plan v2: list every wallet that has ever traded, from the all-time leaderboard (resumable)."""
+    from .history.universe import History, Universe, load_histories, queue, walk
+    from .polymarket.client import LIMITS, RateLimiter
+
+    uni = Universe(args.db.parent / "universe.db")
+    if args.status:
+        import sqlite3
+
+        hist = History(args.db.parent / "history_full.db")
+        print("universe |", uni.counts())
+        print("history  |", hist.counts())
+        done = {w for (w,) in hist.db.execute("SELECT wallet FROM hist")}
+        for lo, hi in ((1e6, 1e15), (1e5, 1e6), (1e4, 1e5), (1e3, 1e4), (0, 1e3)):
+            ws = [w for (w,) in uni.db.execute("SELECT wallet FROM board WHERE board='all:VOLUME' AND volume>=? AND volume<?", (lo, hi))]
+            n = sum(1 for w in ws if w in done)
+            print(f"  volume ${lo:>11,.0f}+: {n:>9,} of {len(ws):>9,} handled ({n / max(len(ws), 1):.1%})")
+        return 0
+    if args.history:
+        hist = History(args.db.parent / "history_full.db")
+        client = Client(RateLimiter({**LIMITS, "activity": args.rate, "_all": max(LIMITS["_all"], args.rate)}))
+        import sqlite3
+
+        tr = sqlite3.connect(f"file:{args.db}?mode=ro", uri=True)
+        extra = [r[0] for r in tr.execute("SELECT wallet FROM wallets")]
+        tr.close()
+        todo = queue(uni, extra, hist.done(), args.min_volume)
+        i, k = (int(x) for x in args.shard.split("/"))
+        if k > 1:  # Python uses one core per process: run k processes, each takes the wallets whose address hashes to i
+            todo = [w for w in todo if int(w[2:10] or "0", 16) % k == i]
+        print(f"history | shard {i}/{k}: {len(todo):,} wallets to load (biggest volume first), {args.threads} threads, at most {args.rate} calls / 10 s", flush=True)
+        stats = load_histories(hist, client, todo, threads=args.threads)
+        print("history |", stats, hist.counts(), flush=True)
+        return 0
+    client = Client()
+    for sort_by in args.boards:
+        r = walk(uni, client, "all", sort_by, restart=args.restart, max_pages=args.max_pages)
+        print(f"universe | {r['board']}: {r['status']}, {r.get('rows', 0):,} rows in {r.get('pages', 0):,} pages", flush=True)
+    print("universe |", uni.counts(), flush=True)
+    return 0
+
+
+def cmd_timeline(args: argparse.Namespace) -> int:
+    """Stage 1 of plan v2: each loaded wallet's timeline, indicators, trends and current phase -> timeline.db."""
+    from .history.timeline import run
+
+    run(args.db.parent, procs=args.procs, limit=args.limit)
+    return 0
+
+
+def cmd_resolutions(args: argparse.Namespace) -> int:
+    """Market resolutions read from the REDEEM rows of every loaded history -> resolutions.db (read by timeline and strategy)."""
+    from .history.resolutions import run
+
+    run(args.db.parent, procs=args.procs)
+    return 0
+
+
+def cmd_brackets(args: argparse.Namespace) -> int:
+    """Per-wallet statistics by bet size and price band for 1, 3, 7, 14, 30, 60, 90 days and all time -> brackets.db."""
+    from .history.brackets import run
+
+    run(args.db.parent, procs=args.procs, limit=args.limit)
+    return 0
+
+
+def cmd_strategy(args: argparse.Namespace) -> int:
+    """Stage 2 of plan v2: strategy profile (hedge, martingale, all-in, specialist...) of the stage-1 candidates -> strategy.db."""
+    from .history.strategy import run
+
+    run(args.db.parent, procs=args.procs, limit=args.limit)
     return 0
 
 
@@ -248,11 +310,6 @@ def main(argv: list[str] | None = None) -> int:
     ls.add_argument("--db", type=Path, default=DEFAULT_DB)
     ls.add_argument("--limit", type=int, default=30)
     ls.set_defaults(func=cmd_list)
-    s = sub.add_parser("score", help="score one or more wallets against C1-C8")
-    s.add_argument("wallets", nargs="+")
-    s.add_argument("--full", action="store_true", help="load everything and check every rule (no early exit)")
-    s.add_argument("--json", action="store_true")
-    s.set_defaults(func=cmd_score)
     m = sub.add_parser("m0112", help="COPY-M0112 model job (runs beside the tracker)")
     m.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; the model keeps m0112.db next to it")
     m.add_argument("--host", default="127.0.0.1")
@@ -260,20 +317,55 @@ def main(argv: list[str] | None = None) -> int:
     m.add_argument("--workers", type=int, default=6)
     m.add_argument("--duration", type=float, help="stop after this many seconds")
     m.add_argument("--train", action="store_true", help="train once now and exit")
+    m.add_argument("--rebuild", type=int, metavar="PROCS", help="rebuild every snapshot under the current key in PROCS processes, train, score, exit (job stopped)")
     m.add_argument("--shard", default="0/1", help="i/k: this process takes the wallets hashing to i of k (start k of them; 0 trains and serves)")
     m.set_defaults(func=cmd_m0112)
     lv = sub.add_parser("live", help="live view of the COPY-M0112 target wallets, with the web UI (stage 2, no orders)")
     lv.add_argument("--db", type=Path, default=DEFAULT_DB)
     lv.add_argument("--host", default="127.0.0.1")
     lv.add_argument("--port", type=int, default=8781)
-    lv.add_argument("--top", type=float, default=10.0, help="also watch the top N%% by rank")
     lv.set_defaults(func=cmd_live)
+    un = sub.add_parser("universe", help="plan v2 stage 0: every wallet that ever traded, from the all-time leaderboard")
+    un.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; universe.db is kept next to it")
+    un.add_argument("--boards", nargs="+", default=["VOLUME", "PNL"], choices=["VOLUME", "PNL"])
+    un.add_argument("--max-pages", type=int, help="stop each walk after this many pages (it resumes next time)")
+    un.add_argument("--restart", action="store_true", help="walk from the first page again")
+    un.add_argument("--status", action="store_true", help="show how far discovery and the history load have got")
+    un.add_argument("--history", action="store_true", help="load every listed wallet's whole history into history_full.db (resumable)")
+    un.add_argument("--threads", type=int, default=8)
+    un.add_argument("--rate", type=int, default=250, help="activity calls per 10 s for this process")
+    un.add_argument("--min-volume", type=float, default=0.0, help="only wallets with at least this all-time volume")
+    un.add_argument("--shard", default="0/1", help="i/k: this process loads the wallets hashing to i of k (start k of them, splitting --rate)")
+    un.set_defaults(func=cmd_universe)
+    tl = sub.add_parser("timeline", help="plan v2 stage 1: timelines and current phase of the loaded wallets")
+    tl.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; timeline.db is kept next to it")
+    tl.add_argument("--procs", type=int, default=6)
+    tl.add_argument("--limit", type=int, help="build at most this many wallets")
+    tl.set_defaults(func=cmd_timeline)
+    sg = sub.add_parser("strategy", help="plan v2 stage 2: strategy profile of the stage-1 candidates")
+    sg.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; strategy.db is kept next to it")
+    sg.add_argument("--procs", type=int, default=8)
+    sg.add_argument("--limit", type=int, help="profile at most this many wallets")
+    sg.set_defaults(func=cmd_strategy)
+    rs = sub.add_parser("resolutions", help="market resolutions from every loaded wallet's redeems")
+    rs.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; resolutions.db is kept next to it")
+    rs.add_argument("--procs", type=int, default=12)
+    rs.set_defaults(func=cmd_resolutions)
+    bk = sub.add_parser("brackets", help="per-wallet stats by bet size and price band, 1 day to all time")
+    bk.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; brackets.db is kept next to it")
+    bk.add_argument("--procs", type=int, default=12)
+    bk.add_argument("--limit", type=int, help="build at most this many wallets")
+    bk.set_defaults(func=cmd_brackets)
     bt = sub.add_parser("bot", help="paper bot kill switch (the bot runs inside `live`)")
     bt.add_argument("--db", type=Path, default=DEFAULT_DB)
     g = bt.add_mutually_exclusive_group(required=True)
     g.add_argument("--kill", action="store_true", help="stop all new orders")
     g.add_argument("--unkill", dest="kill", action="store_false", help="allow orders again")
     bt.set_defaults(func=cmd_bot)
+    ac = sub.add_parser("account", help="the web UI's sign-in account (data/auth.db)")
+    ac.add_argument("--db", type=Path, default=DEFAULT_DB)
+    ac.add_argument("--reset", action="store_true", help="delete the account (forgotten password); the next visit to the UI creates a new one")
+    ac.set_defaults(func=cmd_account)
     args = p.parse_args(argv)
     return args.func(args)
 

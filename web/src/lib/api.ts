@@ -1,29 +1,42 @@
+// The web API client: one function per route, React Query hooks around them, and the auth event that locks the app on a 401.
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { BotSettings, BotSnapshot, CopyPage, CopyReport, CopySettings, CopySettingsResponse, LiveSnapshot, M0112ModelResponse, M0112Page, M0112Wallet, Status, WalletPage } from "./types";
+import type {
+  AccountResponse, AccountSettings, AuthState, BotName, BracketsOverall, BracketsWallet, BotSettings, BotSnapshot, BotsSummary, CopyPage, CopyReport, CopySettings, CopySettingsResponse,
+  M0112ModelResponse, M0112Page, M0112Wallet, RecommendedPage, Status, User, WalletPage,
+} from "./types";
 
 export class ApiError extends Error {
-  constructor(public status: number, message: string) {
+  constructor(public status: number, message: string, public auth?: string) {
     super(message);
   }
 }
 
+/** Fired when the server says the session is gone or locked; the auth gate listens and shows the right screen. */
+export const AUTH_EVENT = "wallet-tracker:auth";
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const r = await fetch(path, init);
+  const r = await fetch(path, { credentials: "same-origin", ...init });
   if (!r.ok) {
     let msg = r.statusText;
+    let auth: string | undefined;
     try {
-      msg = (await r.json()).detail ?? msg;
+      const j = await r.json();
+      msg = j.detail ?? msg;
+      auth = j.auth;
     } catch {
       /* not JSON */
     }
-    throw new ApiError(r.status, msg);
+    if (r.status === 401 && auth) window.dispatchEvent(new CustomEvent(AUTH_EVENT, { detail: auth }));
+    throw new ApiError(r.status, msg, auth);
   }
   if (!(r.headers.get("content-type") ?? "").includes("json")) {
     // the catch-all page route answered: this server process runs code from before the route existed
-    throw new ApiError(r.status, "this server runs older code. Restart the tracker, or open the COPY-M0112 job's port (http://127.0.0.1:8781).");
+    throw new ApiError(r.status, "this server runs older code. Restart it to load the new version.");
   }
   return r.json() as Promise<T>;
 }
+
+const json = (method: string, body?: unknown): RequestInit => ({ method, headers: { "Content-Type": "application/json" }, body: body === undefined ? undefined : JSON.stringify(body) });
 
 export const api = {
   status: () => request<Status>("/api/status"),
@@ -33,15 +46,25 @@ export const api = {
   m0112: (query: string) => request<M0112Page>(`/api/m0112?${query}`),
   m0112Wallet: (wallet: string) => request<M0112Wallet>(`/api/m0112/${wallet}`),
   m0112Model: () => request<M0112ModelResponse>("/api/m0112-model"),
-  live: () => request<LiveSnapshot>("/api/live"),
-  bot: () => request<BotSnapshot>("/api/bot"),
-  botPost: (path: string, body: unknown, method = "POST") =>
-    request<unknown>(`/api/bot/${path}`, { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }),
-  livePin: (wallet: string, pinned: boolean) =>
-    request<{ pins: string[] }>("/api/live/pins", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ wallet, pinned }) }),
+  bots: () => request<BotsSummary>("/api/bots"),
+  bot: (name: BotName) => request<BotSnapshot>(`/api/bot/${name}`),
+  recommended: (name: BotName) => request<RecommendedPage>(`/api/bot/${name}/recommended`),
+  botPost: (path: string, body: unknown, method = "POST") => request<unknown>(`/api/bot/${path}`, json(method, body)),
+  brackets: (wallet: string) => request<BracketsWallet>(`/api/brackets/${wallet}`),
+  bracketsOverall: () => request<BracketsOverall>("/api/brackets-overall"),
   copySettings: () => request<CopySettingsResponse>("/api/copy-settings"),
-  saveCopySettings: (s: CopySettings) =>
-    request<{ settings: CopySettings }>("/api/copy-settings", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(s) }),
+  saveCopySettings: (s: CopySettings) => request<{ settings: CopySettings }>("/api/copy-settings", json("PUT", s)),
+  // sign-in
+  authState: () => request<AuthState>("/api/auth/state"),
+  signup: (b: { email: string; name: string; password: string; settings: Partial<AccountSettings> }) => request<AuthState>("/api/auth/signup", json("POST", b)),
+  login: (b: { email: string; password: string }) => request<AuthState>("/api/auth/login", json("POST", b)),
+  logout: () => request<AuthState>("/api/auth/logout", json("POST")),
+  lock: () => request<AuthState>("/api/auth/lock", json("POST")),
+  unlock: (password: string) => request<AuthState>("/api/auth/unlock", json("POST", { password })),
+  ping: () => request<AuthState>("/api/auth/ping", json("POST")),
+  account: () => request<AccountResponse>("/api/account"),
+  saveAccount: (b: { name?: string; email?: string; settings?: Partial<AccountSettings> }) => request<{ user: User }>("/api/account", json("PUT", b)),
+  changePassword: (old: string, next: string) => request<{ ok: boolean }>("/api/account/password", json("PUT", { old, new: next })),
 };
 
 export const useStatus = () => useQuery({ queryKey: ["status"], queryFn: api.status, refetchInterval: 10_000 });
@@ -56,8 +79,9 @@ export const profileUrl = (wallet: string) => `https://future.news/address/${wal
 export const useCopy = (query: string) =>
   useQuery({ queryKey: ["copy", query], queryFn: () => api.copy(query), placeholderData: keepPreviousData, refetchInterval: 30_000 });
 
+/** The 33-check copy replay of one wallet; a wallet the tracker never checked answers 404 (not an error to retry). */
 export const useCopyReport = (wallet: string | null) =>
-  useQuery({ queryKey: ["copy-report", wallet], queryFn: () => api.copyReport(wallet!), enabled: !!wallet });
+  useQuery({ queryKey: ["copy-report", wallet], queryFn: () => api.copyReport(wallet!), enabled: !!wallet, retry: false });
 
 export const useCopySettings = () => useQuery({ queryKey: ["copy-settings"], queryFn: api.copySettings });
 
@@ -68,6 +92,7 @@ export function useSaveCopySettings() {
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["copy-settings"] });
       qc.invalidateQueries({ queryKey: ["copy"] });
+      qc.invalidateQueries({ queryKey: ["m0112"] });
     },
   });
 }
@@ -80,25 +105,60 @@ export const useM0112Wallet = (wallet: string | null) =>
 
 export const useM0112Model = () => useQuery({ queryKey: ["m0112-model"], queryFn: api.m0112Model, refetchInterval: 30_000 });
 
-export const useLive = () => useQuery({ queryKey: ["live"], queryFn: api.live, refetchInterval: 5_000 });
+export const useBrackets = (wallet: string | null) =>
+  useQuery({ queryKey: ["brackets", wallet], queryFn: () => api.brackets(wallet!), enabled: !!wallet, retry: false });
+export const useBracketsOverall = (enabled: boolean) =>
+  useQuery({ queryKey: ["brackets-overall"], queryFn: api.bracketsOverall, enabled, retry: false, staleTime: 300_000 });
 
-export function useLivePin() {
+export const useBots = () => useQuery({ queryKey: ["bots"], queryFn: api.bots, refetchInterval: 5_000 });
+export const useBot = (name: BotName) => useQuery({ queryKey: ["bot", name], queryFn: () => api.bot(name), refetchInterval: 3_000 });
+export const useRecommended = (name: BotName) => useQuery({ queryKey: ["recommended", name], queryFn: () => api.recommended(name), refetchInterval: 60_000 });
+
+/** kill (every bot) / list / resume / reset / settings (one bot): every change refreshes the bot views */
+export function useBotAction(name: BotName) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ wallet, pinned }: { wallet: string; pinned: boolean }) => api.livePin(wallet, pinned),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["live"] }),
+    mutationFn: ({ path, body, method }: { path: "kill" | "list" | "resume" | "reset" | "settings"; body: unknown; method?: string }) =>
+      api.botPost(path === "kill" ? "kill" : `${name}/${path}`, body, method),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["bot"] });
+      qc.invalidateQueries({ queryKey: ["bots"] });
+      qc.invalidateQueries({ queryKey: ["recommended"] });
+    },
   });
 }
 
-export const useBot = () => useQuery({ queryKey: ["bot"], queryFn: api.bot, refetchInterval: 3_000 });
+// ---- sign-in and account
 
-/** kill / resume / reset / settings: every change refreshes the bot view */
-export function useBotAction() {
+export const useAuth = () => useQuery({ queryKey: ["auth"], queryFn: api.authState, refetchInterval: 60_000, retry: false, refetchOnWindowFocus: true });
+
+/** sign-up / sign-in / unlock / lock / sign-out: each answers with the new auth state, which replaces the cached one */
+export function useAuthAction<A>(fn: (a: A) => Promise<AuthState>) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ path, body, method }: { path: "kill" | "resume" | "reset" | "settings"; body: unknown; method?: string }) => api.botPost(path, body, method),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ["bot"] }),
+    mutationFn: fn,
+    onSuccess: (st) => {
+      qc.setQueryData(["auth"], st);
+      if (st.state === "active") qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== "auth" });
+      else if (st.state !== "locked") qc.removeQueries({ predicate: (q) => q.queryKey[0] !== "auth" }); // signed out: drop cached data
+    },
   });
 }
+
+export const useAccount = () => useQuery({ queryKey: ["account"], queryFn: api.account, refetchInterval: 30_000 });
+
+export function useSaveAccount() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: api.saveAccount,
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["account"] });
+      qc.invalidateQueries({ queryKey: ["auth"] });
+      qc.invalidateQueries({ queryKey: ["bots"] });
+    },
+  });
+}
+
+export const useChangePassword = () => useMutation({ mutationFn: ({ old, next }: { old: string; next: string }) => api.changePassword(old, next) });
 
 export type { BotSettings };

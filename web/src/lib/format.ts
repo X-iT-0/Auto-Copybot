@@ -1,4 +1,5 @@
 // Display formatting. Numbers are always shown with a sign where they are profit or loss,
+
 // so colour is never the only cue (design system rule).
 
 const MINUS = "−";
@@ -53,3 +54,22 @@ export function days(n: number | null | undefined): string {
   if (n === null || n === undefined) return "—";
   return n < 10 ? `${n.toFixed(1)} d` : `${Math.round(n).toLocaleString("en-US")} d`;
 }
+
+export function initials(name: string) {
+  const parts = name.trim().split(/\s+/).filter(Boolean);
+  return ((parts[0]?.[0] ?? "?") + (parts.length > 1 ? parts[parts.length - 1][0] : "")).toUpperCase();
+}
+
+export const cents = (x: number | null | undefined, d = 1) => (x === null || x === undefined ? "—" : `${(x * 100).toFixed(d)}¢`);
+
+export const signedCents = (x: number | null | undefined) => (x == null ? "—" : `${x >= 0 ? "+" : "−"}${Math.abs(x * 100).toFixed(2)}¢`);
+
+export const clock = (ts: number | null | undefined) => (ts ? new Date(ts * 1000).toLocaleString([], { hour12: false, month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "—");
+
+export const signedUsd = (x: number | null | undefined) => compactUsd(x, { signed: true });
+
+export const signedPct = (x: number | null | undefined, d = 1) => (x == null ? "—" : `${x >= 0 ? "+" : "−"}${Math.abs(x * 100).toFixed(d)}%`);
+
+export const tone = (x: number | null | undefined) => ((x ?? 0) > 0 ? "profit" : (x ?? 0) < 0 ? "loss" : "");
+
+export const ratioText = (n: number | null | undefined) => (n ? `1:${n >= 10 ? Math.round(n) : n}` : "—");

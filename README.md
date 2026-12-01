@@ -20,15 +20,39 @@ Amount boxes accept `2.5k` and `1m`. Wallets with more than 50,000 positions are
 
 Metrics are loaded for every wallet, then refreshed when the wallet trades again (at most every 6 hours) and every 3 days regardless. On a database from the earlier rules-only version, every wallet is queued once for metrics on the first start.
 
-The C1-C10 rules from the earlier version still work from the command line (`score`), but no longer decide which wallets are listed.
 
-## Copy targets (the home page)
+## Sign-in
+
+The web UI is behind a local account (`data/auth.db`). The first visit creates it in three steps: email and password, display name and
+an optional Polymarket address (public, read-only; empty uses `POLYMARKET_ADDRESS` from `.env`), then the auto-lock time. After that
+the page asks you to sign in. After 30 minutes without a click, key press or scroll (changeable in **Account settings**, under your
+name in the top bar), every page locks until you enter the password again; background refreshes don't count as activity, and the
+bots keep running. Every `/api` route needs a signed-in, unlocked session.
+
+Forgot the password: `python -m wallet_tracker account --reset` deletes the account, and the next visit creates a new one.
+
+## Copy wallets (the home page)
+
+The **Copy wallets** page joins the copy-target checks and COPY-M0112: every scored wallet is in one of three lists (plan v2, stage 6),
+with the reason on each row.
+
+| List | Statuses | Shown with it |
+|---|---|---|
+| Copy list | target: passes every hard rule, fits your bankroll, enough data, meets the copy rule | |
+| Observation | watch, thin, no model yet | what it is missing (e.g. "chance of profit 48%: needs 60%") |
+| Excluded | fails a hard rule, or too big for your bankroll | the rules it fails |
+
+The copy rule is a chance of profit of 60%+, or the top 1/5/10/20% of scored wallets. Click a wallet for its hard rules, ratio, track
+record, the model's reasons and the 33 copy checks below. The copy settings (ratio, minimum order, slippage, bankroll) are in the
+sidebar and on the Account page.
+
+### Copy targets (the 33 copy checks)
 
 Finds wallets worth copy trading at your size. Settings live in the sidebar (defaults: ratio **1:30**, **$1** minimum order, **3¢** slippage, **$1,000** bankroll); saving new ones re-checks every candidate.
 
 **Stage 1**, from stored metrics, no API calls: traded in the last 2 days, all-time PnL above 0, average bet ≥ ratio × minimum order, at most 200 trades a day over the wallet's life.
 
-**Stage 2**, `wallet_tracker/copytrade.py`, once a day per candidate: loads 90 days of fills and the resolution of every market, rebuilds positions, and replays them as a copier would (each buy ÷ ratio, filled slippage worse, skipped under the minimum order; sells followed in proportion; $1/$0 at resolution). Then 33 checks, mostly over the last 30 days:
+**Stage 2**, `wallet_tracker/copycheck/replay.py`, once a day per candidate: loads 90 days of fills and the resolution of every market, rebuilds positions, and replays them as a copier would (each buy ÷ ratio, filled slippage worse, skipped under the minimum order; sells followed in proportion; $1/$0 at resolution). Then 33 checks, mostly over the last 30 days:
 
 | Group | Checks |
 |---|---|
@@ -40,11 +64,11 @@ Finds wallets worth copy trading at your size. Settings live in the sidebar (def
 | Clean trading | ≤ 5% of markets/events hedged (both sides, or several outcomes of one event), ≤ 15% sold before resolution, ≤ 10% partly sold |
 | Composure | bet-size variation ≤ 1.0, next bet after a loss ≤ 1.3× after a win, no burst of buys after losses, ≤ 10% averaged down, largest ≤ 5× median, ≤ 5% below 10¢, steady daily pace |
 
-A **target** fails no check; checks without enough data show n/a and do not count. Targets rank by copy PnL ÷ copy drawdown. Click a row for every check with its number and rule, or run `python -m wallet_tracker copy <wallet>`. Thresholds are in `evaluate()` in `copytrade.py`.
+A **target** fails no check; checks without enough data show n/a and do not count. Each wallet's side panel on Copy wallets shows every check with its number and rule, or run `python -m wallet_tracker copy <wallet>`. Thresholds are in `evaluate()` in `copycheck/replay.py`.
 
 ## COPY-M0112 (model, stage 1)
 
-Design and decisions: `docs/COPY-M0112.md`. Code: `wallet_tracker/m0112.py` (exclusions, ratio, features, label, training) and `wallet_tracker/m0112_job.py` (the job). It runs as its own processes beside the tracker, which it never stops: it reads `data/tracker.db` and keeps its own `data/m0112.db`.
+Design and decisions: `docs/COPY-M0112.md`. Code: `wallet_tracker/model/m0112.py` (exclusions, ratio, features, label, training) and `wallet_tracker/model/job.py` (the job). It runs as its own processes beside the tracker, which it never stops: it reads `data/tracker.db` and keeps its own `data/m0112.db`.
 
 ```
 python -m wallet_tracker m0112 --shard 0/4 --workers 8              # trains, scores, serves the UI on :8781
@@ -52,25 +76,24 @@ python -m wallet_tracker m0112 --shard 1/4 --workers 8 --port 0     # likewise 2
 python -m wallet_tracker m0112 --train --port 0                     # retrain now (otherwise weekly, or when labelled rows grow by 25%)
 ```
 
-The page is **COPY-M0112** in the top bar (Wallets and Model tabs). A tracker started before this code existed doesn't have its API routes; use port 8781 until the tracker is next restarted.
+Its wallets and model are on the **Copy wallets** page (Wallets and Model tabs; `/m0112` links still work).
 
 - Candidates: traded in the last 2 days, all-time PnL above 0, average bet at least the minimum order, not a bot; plus up to 3,000 wallets that stopped trading in the last 45 days, for training only. History: 150 days on first load, kept up to 200 days.
 - Exclusions X1-X6 as in the design doc, with these details: X4 "on record" is the last 90 days, and "frequent streaks of 3" also needs at least two of them; X3 allows up to 15% of buys at 95¢+.
 - The safety factor uses correlation weights learned per trading style (by average entry price); each wallet's side panel shows its style and how its factor is built from every weighted indicator. A safe fortnight needs copy profit of at least 2% of the money put in, drawdown at most 10% of bankroll and no 5-loss streak.
 - Snapshots every Thursday with 60 days of history before them; the label is the copy replay of the next 14 days (positions finished within 21). The exclusions gate wallets and are not inputs of the safety factor.
 
-## Live view (COPY-M0112 stage 2, read-only)
+## Live engine (COPY-M0112 stage 2, read-only)
 
 ```
-python -m wallet_tracker live --port 8781      # the whole web UI plus the Live page; run model shard 0 with --port 0 beside it
+python -m wallet_tracker live --port 8781      # the live engine, the paper bots and the whole web UI
 ```
 
-The **Live** page watches the "Copy" wallets (threshold 30), the top 10% by rank, and any wallet pinned on the page:
-- **fills** are read on-chain every 1.5 s: the `OrderFilled` events of Polymarket's three exchange contracts (0xe111…, 0xe222…, 0xe333…), filtered by the wallet as the order's maker, from the free public Polygon node. The Data API is polled too, as a backstop and to measure how much later it shows the same fill. The page shows both delays.
-- **order books and trades** come from Polymarket's market websocket, for every market a watched wallet holds or just traded.
-- **your copy**: for each target buy, what a copy at that wallet's ratio would have paid against the live asks, capped at their price + slippage (never above 80¢, nothing at 95¢+), and how much would have stayed unfilled.
+`wallet_tracker/bots/live.py` watches the wallets the paper bots suggest or copy, and hands every new fill to the bots:
+- **fills** are read on-chain every 1.5 s: the `OrderFilled` events of Polymarket's three exchange contracts (0xe111…, 0xe222…, 0xe333…), filtered by the wallet as the order's maker, from the free public Polygon node. The Data API is polled too, as a backstop.
+- **order books** come from Polymarket's market websocket, for every market a watched wallet or a bot holds or just traded; the bots price each copy against them.
 
-No orders are placed; that is stage 3. Fills are kept in `data/m0112.db` (`live_fills`) for the stage-3 comparison.
+No orders are placed. Fills are kept in `data/m0112.db` (`live_fills`).
 
 ## Paper bot (COPY-M0112 stage 3, no real orders)
 
@@ -112,7 +135,7 @@ Other commands:
 ```
 python -m wallet_tracker list --limit 30          # top wallets by PnL, in the terminal
 python -m wallet_tracker copy 0xabc...           # copy-trading checklist for a wallet, run now
-python -m wallet_tracker score <wallet> --full    # check one wallet against the old C1-C10 rules
+python -m wallet_tracker account                  # the web UI's account (--reset: forgotten password)
 ```
 
 ## When something looks wrong
@@ -132,7 +155,8 @@ To start over, stop the tracker and delete `data/tracker.db` (plus `tracker.db-w
 
 ```
 python -m pytest                      # Python tests
-cd web && npm install && npm test     # web tests
+python -m ruff check wallet_tracker tests   # lint (rules in pyproject.toml)
+cd web && npm install && npm test     # web tests (next to the code they cover: *.test.tsx)
 cd web && npm run build               # rebuild the UI that `serve` hosts (web/dist)
 cd web && npm run dev                 # UI with hot reload on :5173, using the API on :8780
 ```
@@ -141,18 +165,22 @@ cd web && npm run dev                 # UI with hot reload on :5173, using the A
 
 | Path | What |
 | --- | --- |
-| `wallet_tracker/m0112.py`, `m0112_job.py` | COPY-M0112: exclusions, per-wallet ratio, learned safety factor; the job that loads, trains and scores |
-| `wallet_tracker/bot.py` | paper copy bot: decisions, simulated fills, limits, kill switch (stage 3) |
-| `wallet_tracker/live.py` | live view: on-chain fill detection, order books, copy estimates (stage 2) |
-| `wallet_tracker/copytrade.py` | copy-trading check: fills to positions, copier replay, the 33 checks |
-| `wallet_tracker/metrics.py` | loads one wallet's dashboard metrics and categories |
-| `wallet_tracker/rules.py` | PnL, win rate and drawdown maths; the old C1-C10 rules |
-| `wallet_tracker/history.py` | rule scoring for the `score` command |
-| `wallet_tracker/api.py` | API client (Data API, Gamma, Polygon RPC), kept under published rate limits |
-| `wallet_tracker/tracker.py` | feed poller, metric workers, refresh policy |
-| `wallet_tracker/store.py` | SQLite store (also the work queue and the event-category cache) |
-| `wallet_tracker/server.py` | FastAPI app: status, and the filtered wallet list |
-| `web/` | React UI: Copy targets (home) and All wallets (filter panel and table) |
+| `wallet_tracker/__main__.py` | the command line (`python -m wallet_tracker <command>`) |
+| `wallet_tracker/paths.py` | where `data/`, `.env` and the built UI live |
+| `wallet_tracker/polymarket/` | `client.py`: Data API, Gamma and Polygon RPC client, kept under the published rate limits |
+| `wallet_tracker/tracker/` | `engine.py` feed poller, metric workers, refresh policy · `store.py` SQLite store and work queue · `metrics.py` one wallet's dashboard metrics · `pnl.py` win rate and drawdown maths |
+| `wallet_tracker/copycheck/` | `replay.py`: fills to positions, the copier replay at your ratio, the 33 copy checks |
+| `wallet_tracker/model/` | `m0112.py` COPY-M0112 hard rules, ratio, features, models · `job.py` the job that loads, trains and scores |
+| `wallet_tracker/history/` | plan v2 stages 0-1: `universe.py` every wallet that ever traded, `timeline.py` per-wallet timelines |
+| `wallet_tracker/bots/` | `live.py` live engine (fills, order books) · `paper.py` the three paper bots · `account.py` your account from `.env` |
+| `wallet_tracker/server/` | `app.py` the FastAPI web API · `auth.py` local sign-in, sessions, auto-lock |
+| `tests/` | Python tests, one file per module (`test_<module>.py`) |
+| `web/src/pages/` | one file per page: Copy wallets (home), Paper bot, All wallets, Account |
+| `web/src/components/` | shared pieces (`Layout`, `FilterPanel`, `ui`) and one folder per page: `copy-wallets/`, `bot/`, `auth/`, `account/` |
+| `web/src/lib/` | `api.ts` API client and hooks · `types.ts` API shapes · `format.ts` number formats · `m0112.ts` model vocabulary · `filters.ts` |
+| `web/src/styles/` | `tokens.css` colors and sizes · `app.css` every component's styles |
+| `docs/` | design and research: COPY-M0112, its PnL research, picks review, plan v2 |
+| `data/`, `logs/` | databases and run output (not committed) |
 
 Notes from building it:
 - The trade feed is cached by Polymarket's CDN for up to 5 minutes, so each poll uses a request parameter that changes every second.
