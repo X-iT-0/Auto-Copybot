@@ -466,6 +466,7 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
         return d
 
     brackets_path = db_path.parent / "brackets.db"
+    verdicts_path = db_path.parent / "verdicts.db"
 
     def brackets_connect() -> sqlite3.Connection:
         if not brackets_path.exists():
@@ -483,11 +484,15 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
         """One wallet's buy orders by bet size x price band, per period: [orders, $ in, realized PnL, won, lost, open, $ in settled orders, shares]."""
         from ..history.brackets import load
 
+        from ..history.verdicts import judge_window
+
         with closing(brackets_connect()) as con:
             d = load(con, wallet)
         if d is None:
             raise HTTPException(404, "no statistics for this wallet: its history is not loaded yet, or it has no trades")
-        return {"wallet": wallet.lower(), **brackets_bands(), **d}
+        # copy / reduce / skip per band and period, judged on the fly so every period has one
+        verdicts = {w: judge_window(cells) for w, cells in d["windows"].items()}
+        return {"wallet": wallet.lower(), **brackets_bands(), **d, "verdicts": verdicts}
 
     @app.get("/api/brackets-overall")
     def brackets_overall() -> dict:
@@ -498,7 +503,40 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
         windows: dict = {}
         for win, cell, s, w, leak in rows:
             windows.setdefault(win, {})[cell] = {"sum": json.loads(s), "wallets": w, "leaking": leak}
-        return {"wallets": n, **brackets_bands(), "windows": windows}
+        verdicts: dict = {}
+        if verdicts_path.exists():  # wallets per verdict and band, for the periods verdicts.db stores
+            with closing(sqlite3.connect(f"file:{verdicts_path.as_posix()}?mode=ro", uri=True, timeout=10)) as con:
+                for win, cell, c, r, sk, f, cp, sp in con.execute("SELECT win, cell, copy, reduce, skip, few, copy_pnl, skip_pnl FROM overall"):
+                    verdicts.setdefault(win, {})[cell] = {"copy": c, "reduce": r, "skip": sk, "few": f, "copy_pnl": cp, "skip_pnl": sp}
+        return {"wallets": n, **brackets_bands(), "windows": windows, "verdicts": verdicts}
+
+    VERDICT_SORTS = {"kept_pnl": "kept_pnl", "gain": "gain", "pnl": "pnl", "copy": "n_copy", "skip": "n_skip", "orders": "orders", "usd": "usd"}
+
+    @app.get("/api/band-verdicts")
+    def band_verdicts(win: str = "all", scope: str = "shortlist", sort: str = "kept_pnl", desc: bool = True,
+                      q: str = "", limit: int = Query(100, ge=1, le=500), offset: int = Query(0, ge=0)) -> dict:
+        """Wallets with their copy verdicts per band: PnL, PnL with the skip bands left out, cells per verdict.
+        scope: shortlist (the stage-2 shortlist) or all (every wallet with 10+ buy orders)."""
+        if not verdicts_path.exists():
+            raise HTTPException(503, "Copy verdicts have not been built yet. Run: python -m wallet_tracker verdicts")
+        if sort not in VERDICT_SORTS:
+            raise HTTPException(400, f"sort must be one of {sorted(VERDICT_SORTS)}")
+        where, args = ["win = ?"], [win]
+        if scope == "shortlist":
+            where.append("shortlist = 1")
+        if q:
+            where.append("wallet LIKE ?")
+            args.append(q.lower().strip() + "%")
+        w = " AND ".join(where)
+        cols = "wallet, shortlist, type, orders, usd, pnl, kept_pnl, gain, skip_usd, n_copy, n_reduce, n_skip, n_few, n_suspect, best, worst"
+        with closing(sqlite3.connect(f"file:{verdicts_path.as_posix()}?mode=ro", uri=True, timeout=30)) as con:
+            con.row_factory = sqlite3.Row
+            tot = dict(con.execute(f"SELECT COUNT(*) AS wallets, COALESCE(SUM(pnl), 0) AS pnl, COALESCE(SUM(kept_pnl), 0) AS kept_pnl, "
+                                   f"SUM(n_skip > 0) AS with_skip, SUM(n_copy > 0) AS with_copy, SUM(n_suspect > 0) AS with_suspect FROM verdicts WHERE {w}", args).fetchone())
+            rows = [dict(r) for r in con.execute(f"SELECT {cols} FROM verdicts WHERE {w} ORDER BY {VERDICT_SORTS[sort]} {'DESC' if desc else 'ASC'}, wallet "
+                                                 f"LIMIT ? OFFSET ?", [*args, limit, offset])]
+            built = con.execute("SELECT value FROM meta WHERE key = 'built_at'").fetchone()
+        return {"win": win, "scope": scope, "sort": sort, "total": tot, "rows": rows, "built_at": int(built[0]) if built else None, **brackets_bands()}
 
     def bots_or_503() -> dict:
         if live is None or not getattr(live, "bots", None):

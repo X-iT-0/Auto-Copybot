@@ -184,6 +184,36 @@ For every wallet and every trader group, replay copying each trade at your condi
   Default: one flat ratio with a $1 floor, no % cap per buy, and risk held by the wallet's allocation.
   A size tier is skipped only with strong evidence.
 
+**First run, 1 Dec 2026** (`python -m wallet_tracker stage4` -> `data/stage4.db`; 542 shortlisted wallets, $1,000 each with
+no more than $1,000 open, ratio chosen on days 120-60 ago, scored on the last 60 days):
+  - flat ratio, $1 per order: +$466k in 60 days (+$117k in 14), 79% of wallets profitable, median +$348 a wallet, 40 lost
+    $500 or more; the copy captured a median 71% of the wallet's own PnL / ratio;
+  - $1 rounding per fill, per order or per position barely matters in dollars (+$452k to +$474k); per position skips least
+    and has the fewest big losers (32);
+  - band verdicts (skip 0, reduce 1/2) made a little less (+$457k) with slightly fewer big losers (33). They let the ratio go
+    lower for 315 wallets (decision 9), but that did not add profit;
+  - a ratio chosen on the earlier 60 days still fitted the last 60 for only 215 of 402 wallets: copies were skipped for lack
+    of money (19% on average). A ratio recalculated as the wallet's bet sizes change is the next test;
+  - **caveat:** the shortlist itself was chosen on data that includes the last 60 days, so these results are flattering.
+    A fair test picks the wallets as of 60 days ago.
+
+**Walk-forward test and the new candidate rule, 1 Dec 2026** (`python -m wallet_tracker walkforward` -> `data/walkforward.db`,
+`python -m wallet_tracker candidates` -> `data/candidates.db`). Wallets are judged on evidence, not age:
+  - on 11 dates (every 7 days, 90 to 14 days ago) every wallet was judged only on what was known that day, whatever its age,
+    and each that qualified was copied for 14 days with $1,000 and a ratio recalculated daily from its largest open money
+    over the previous 30 days (copies skipped for lack of money fell from 19% to 2.4%); 97,947 picks;
+  - weak evidence (z under 3) lost or broke even at every age; strong evidence paid at every age;
+  - two kinds of evidence, either is enough: **bets held to resolution** (z >= 5 over 30+ bets, edge >= 3c: +$169 a pick on
+    $1,000 in 14 days) or **money returned** over finished positions (money_z >= 5 over 30+ positions: +$151 a pick). The
+    second covers wallets that sell before resolution or win by sizing (e.g. 0xd5bf2e7a);
+  - plus no loss over the last 30 days and under half the buy money at 95c+. No activity rule (decision of 1 Dec): a pause
+    is not an exit, and copying an idle wallet costs nothing; a wallet leaves the lists when its evidence weakens;
+  - wallets 7-30 days old passing the rule made the most (+$297 a pick, 77% profitable, positive on 11 of 11 dates);
+    under 7 days there are too few yet to tell;
+  - today's lists (wallets active in the last 90 days): 1,103 to copy (8 under 7 days old, 43 aged 7-30 days, 47 aged
+    30-60 days; 613 bought in the last 7 days, 133 paused 7-30 days, 350 paused 30+ days), 13,172 to observe (z >= 3,
+    promoted as soon as the evidence is strong). The Copy bands page and the band verdicts use this list.
+
 The output is copy $ and copy % for 7, 14, 30 and 60 days, worst drawdown, longest losing run, and the share of the wallet's
 own profit the copy captured. **This is the number the lists are built on.**
 
@@ -251,7 +281,9 @@ The tracker keeps running throughout. Heavy loading runs at gentle rates so the 
 - New: **statistics by bet size x price** for every wallet and period (1, 3, 7, 14, 30, 60, 90 days, all time): orders, money
   in, realized PnL, win rate, average price and edge per cell, and where each wallet leaks money. Built by
   `python -m wallet_tracker brackets` into `data/brackets.db`, shown on the dashboard page "Bet size × price", and used as
-  model features (which bands to copy 1:1, 1:N, or skip).
+  model features (which bands to copy 1:1, 1:N, or skip). Bet size bands: <$1, $1–10, $10–100, $100–500, $500–1k,
+  $1k–2k, $2k–5k, $5k–10k, $10k+ (finer above $500 because those decide what a small balance can copy). Price bands:
+  1–10¢, 10–30¢, 30–60¢, 60–85¢, 85–95¢, 95–100¢.
 
 The questions as first asked:
 

@@ -543,8 +543,8 @@ export interface RecommendedPage {
   rows: Recommended[];
 }
 
-/** One cell of the bet-size x price statistics: [orders, $ in, realized PnL, won, lost, open, $ in settled orders, shares]. */
-export type BracketCell = [number, number, number, number, number, number, number, number];
+/** [orders, $ in, PnL, won, lost, open, $ in settled, shares, held won, held lost, held $ in, held shares] — "held" = kept to resolution. */
+export type BracketCell = [number, number, number, number, number, number, number, number, number, number, number, number];
 /** Cells of one period, keyed "sizeBand,priceBand" (indexes into size_bands / price_bands). */
 export type BracketCells = Record<string, BracketCell>;
 
@@ -555,13 +555,80 @@ export interface BracketBands {
   cell: string[];
 }
 
+export type Verdict = "copy" | "reduce" | "skip" | "few";
+
+/** The copy verdict of one band, with what it rests on (z = edge / its standard error). */
+export interface CellVerdict {
+  v: Verdict;
+  z: number | null;
+  edge: number | null;
+  ret: number | null;
+  settled: number;
+  held: number;
+  suspect: boolean;
+}
+
+export interface WindowVerdict {
+  cells: Record<string, CellVerdict>;
+  pnl: number;
+  kept_pnl: number;
+  skip_pnl: number;
+  usd: number;
+  skip_usd: number;
+  copy: number;
+  reduce: number;
+  skip: number;
+  few: number;
+  suspect: number;
+}
+
 export interface BracketsWallet extends BracketBands {
   wallet: string;
   built_at: number;
   windows: Record<string, BracketCells>;
+  verdicts: Record<string, WindowVerdict>;
+}
+
+/** All wallets: how many wallets get each verdict in a band, and the PnL of the copy and skip ones. */
+export interface VerdictOverall {
+  copy: number;
+  reduce: number;
+  skip: number;
+  few: number;
+  copy_pnl: number;
+  skip_pnl: number;
 }
 
 export interface BracketsOverall extends BracketBands {
   wallets: number;
   windows: Record<string, Record<string, { sum: BracketCell; wallets: number; leaking: number }>>;
+  verdicts: Record<string, Record<string, VerdictOverall>>;
+}
+
+export interface BandVerdictRow {
+  wallet: string;
+  shortlist: number;
+  type: string | null;
+  orders: number;
+  usd: number;
+  pnl: number;
+  kept_pnl: number;
+  gain: number;
+  skip_usd: number;
+  n_copy: number;
+  n_reduce: number;
+  n_skip: number;
+  n_few: number;
+  n_suspect: number;
+  best: string | null;
+  worst: string | null;
+}
+
+export interface BandVerdictsPage extends BracketBands {
+  win: string;
+  scope: string;
+  sort: string;
+  built_at: number | null;
+  total: { wallets: number; pnl: number; kept_pnl: number; with_skip: number; with_copy: number; with_suspect: number };
+  rows: BandVerdictRow[];
 }

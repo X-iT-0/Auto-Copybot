@@ -502,3 +502,6 @@ table.bk-grid th.num { text-align: center; }
 .bk-tip dl { margin: 0; display: grid; grid-template-columns: auto auto; gap: 4px 14px; font-size: 12px; }
 .bk-tip dt { color: var(--text-label); }
 .bk-tip dd { margin: 0; text-align: right; color: var(--text); }
+.bk-warn { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); font-size: 13px; }
+.bk-swatch-empty { border-style: dashed; }
+.bk-flag { cursor: help; }

@@ -1,15 +1,16 @@
 // Bet size x price statistics: derived numbers per cell, totals, colours and the plain-language summary.
-import type { BracketCell, BracketCells } from "./types";
+import type { BracketCell, BracketCells, CellVerdict, Verdict, VerdictOverall } from "./types";
 
-export const EMPTY: BracketCell = [0, 0, 0, 0, 0, 0, 0, 0];
-export const [ORDERS, USD, PNL, WON, LOST, OPEN, USD_SETTLED, SHARES] = [0, 1, 2, 3, 4, 5, 6, 7];
+export const EMPTY: BracketCell = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+export const [ORDERS, USD, PNL, WON, LOST, OPEN, USD_SETTLED, SHARES, H_WON, H_LOST, H_USD, H_SHARES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
-export type Metric = "pnl" | "edge" | "orders" | "usd" | "leaking";
+export type Metric = "pnl" | "edge" | "orders" | "usd" | "verdict" | "leaking";
 export const METRICS: { key: Metric; label: string; overallOnly?: boolean }[] = [
   { key: "pnl", label: "Realized PnL" },
   { key: "edge", label: "Edge" },
   { key: "orders", label: "Orders" },
   { key: "usd", label: "Money in" },
+  { key: "verdict", label: "Copy verdict" },
   { key: "leaking", label: "Wallets losing", overallOnly: true },
 ];
 
@@ -35,8 +36,17 @@ export interface Derived {
   won: number;
   lost: number;
   open: number;
+  /** Trade win rate: settled orders that made any profit, resales included. */
   winRate: number | null;
   avgPrice: number | null;
+  /** Orders held untouched to resolution, won and lost (a 50-50 resolution counts in neither). */
+  held: number;
+  heldWon: number;
+  /** Resolution win rate: of the held orders, the share whose outcome won — the chance of the bet itself winning. */
+  betWinRate: number | null;
+  /** Average price of the held orders. */
+  betAvgPrice: number | null;
+  /** Edge = resolution win rate − the average price of those same orders. */
   edge: number | null;
   ret: number | null;
 }
@@ -45,9 +55,13 @@ export function derive(c: BracketCell): Derived {
   const settled = c[WON] + c[LOST];
   const winRate = settled ? c[WON] / settled : null;
   const avgPrice = c[SHARES] > 0 ? c[USD] / c[SHARES] : null;
+  const held = (c[H_WON] ?? 0) + (c[H_LOST] ?? 0);
+  const betWinRate = held ? c[H_WON] / held : null;
+  const betAvgPrice = c[H_SHARES] > 0 ? c[H_USD] / c[H_SHARES] : null;
   return {
     orders: c[ORDERS], usd: c[USD], pnl: c[PNL], settled, won: c[WON], lost: c[LOST], open: c[OPEN], winRate, avgPrice,
-    edge: winRate !== null && avgPrice !== null ? winRate - avgPrice : null,
+    held, heldWon: c[H_WON] ?? 0, betWinRate, betAvgPrice,
+    edge: betWinRate !== null && betAvgPrice !== null ? betWinRate - betAvgPrice : null,
     ret: c[USD_SETTLED] > 0 ? c[PNL] / c[USD_SETTLED] : null,
   };
 }
@@ -58,6 +72,7 @@ export function metricValue(m: Metric, c: BracketCell, leak?: { wallets: number;
   if (m === "edge") return d.edge;
   if (m === "orders") return d.orders || null;
   if (m === "usd") return d.usd || null;
+  if (m === "verdict") return null; // coloured by verdict, not by a number
   return leak && leak.wallets ? leak.leaking / leak.wallets : null;
 }
 
@@ -80,9 +95,39 @@ export function fill(m: Metric, v: number | null, scale: number): string {
 /** The colour scale: the largest absolute value among the cells (edge is fixed at 25c, the share at 100%). */
 export function scaleOf(m: Metric, values: (number | null)[]): number {
   if (m === "edge") return 0.25;
-  if (m === "leaking") return 1;
+  if (m === "leaking" || m === "verdict") return 1;
   return Math.max(0, ...values.map((v) => Math.abs(v ?? 0)));
 }
+
+// Copy verdicts: blue = copy at the full ratio, gray = reduced ratio, red = skip (a leak); always shown with their word.
+export const VERDICT_LABEL: Record<Verdict, string> = { copy: "Copy", reduce: "Reduce", skip: "Skip", few: "Too few" };
+export const VERDICT_HELP: Record<Verdict, string> = {
+  copy: "proven edge and profitable: copy at the full ratio",
+  reduce: "mixed evidence: copy at a reduced ratio",
+  skip: "loses money: do not copy",
+  few: "under 10 settled orders: not judged, copy at a reduced ratio",
+};
+
+export function verdictFill(v: Verdict | undefined): string {
+  if (v === "copy") return `color-mix(in oklab, ${GAIN} 70%, ${MID})`;
+  if (v === "skip") return `color-mix(in oklab, ${LOSS} 70%, ${MID})`;
+  if (v === "reduce") return MID;
+  return "transparent";
+}
+
+/** All wallets: the share of judged wallets (few excluded) that skip a band, and the share that copy it. */
+export function verdictShares(o: VerdictOverall | undefined) {
+  const judged = o ? o.copy + o.reduce + o.skip : 0;
+  return judged ? { skip: o!.skip / judged, copy: o!.copy / judged, judged } : null;
+}
+
+/** The colour of a band in the all-wallets verdict view: redder the more wallets skip it, by the skip share. */
+export function verdictShareFill(o: VerdictOverall | undefined): string {
+  const s = verdictShares(o);
+  return s ? fill("leaking", s.skip, 1) : "transparent";
+}
+
+export type { CellVerdict };
 
 export const pctTxt = (x: number) => (x > 0 && x < 0.001 ? "<0.1%" : `${(x * 100).toFixed(x < 0.1 ? 1 : 0)}%`);
 

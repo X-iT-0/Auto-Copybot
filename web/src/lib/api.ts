@@ -1,7 +1,7 @@
 // The web API client: one function per route, React Query hooks around them, and the auth event that locks the app on a 401.
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
-  AccountResponse, AccountSettings, AuthState, BotName, BracketsOverall, BracketsWallet, BotSettings, BotSnapshot, BotsSummary, CopyPage, CopyReport, CopySettings, CopySettingsResponse,
+  AccountResponse, AccountSettings, AuthState, BandVerdictsPage, BotName, BracketsOverall, BracketsWallet, BotSettings, BotSnapshot, BotsSummary, CopyPage, CopyReport, CopySettings, CopySettingsResponse,
   M0112ModelResponse, M0112Page, M0112Wallet, RecommendedPage, Status, User, WalletPage,
 } from "./types";
 
@@ -52,6 +52,7 @@ export const api = {
   botPost: (path: string, body: unknown, method = "POST") => request<unknown>(`/api/bot/${path}`, json(method, body)),
   brackets: (wallet: string) => request<BracketsWallet>(`/api/brackets/${wallet}`),
   bracketsOverall: () => request<BracketsOverall>("/api/brackets-overall"),
+  bandVerdicts: (q: BandVerdictsQuery) => request<BandVerdictsPage>(`/api/band-verdicts?${new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)]))}`),
   copySettings: () => request<CopySettingsResponse>("/api/copy-settings"),
   saveCopySettings: (s: CopySettings) => request<{ settings: CopySettings }>("/api/copy-settings", json("PUT", s)),
   // sign-in
@@ -107,6 +108,17 @@ export const useM0112Model = () => useQuery({ queryKey: ["m0112-model"], queryFn
 
 export const useBrackets = (wallet: string | null) =>
   useQuery({ queryKey: ["brackets", wallet], queryFn: () => api.brackets(wallet!), enabled: !!wallet, retry: false });
+export interface BandVerdictsQuery {
+  win: string;
+  scope: "shortlist" | "all";
+  sort: string;
+  desc: boolean;
+  q: string;
+  limit: number;
+  offset: number;
+}
+export const useBandVerdicts = (q: BandVerdictsQuery) =>
+  useQuery({ queryKey: ["band-verdicts", q], queryFn: () => api.bandVerdicts(q), retry: false, placeholderData: keepPreviousData });
 export const useBracketsOverall = (enabled: boolean) =>
   useQuery({ queryKey: ["brackets-overall"], queryFn: api.bracketsOverall, enabled, retry: false, staleTime: 300_000 });
 

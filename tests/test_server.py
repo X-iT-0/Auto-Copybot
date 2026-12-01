@@ -87,13 +87,36 @@ def test_brackets_endpoints(api, tmp_path):
     assert api.get(f"/api/brackets/{A}").status_code == 503  # not built yet
     con = sqlite3.connect(tmp_path / "brackets.db")
     con.executescript(SCHEMA)
-    data = {"30d": {"2,3": [15, 1000, -150, 10, 5, 0, 1000, 1400]}, "all": {"2,3": [15, 1000, -150, 10, 5, 0, 1000, 1400], "1,0": [5, 20, 30, 2, 3, 0, 20, 400]}}
+    data = {"30d": {"2,3": [15, 1000, -150, 10, 5, 0, 1000, 1400, 8, 4, 700, 1000]}, "all": {"2,3": [15, 1000, -150, 10, 5, 0, 1000, 1400, 8, 4, 700, 1000], "1,0": [5, 20, 30, 2, 3, 0, 20, 400, 1, 2, 10, 200]}}
     with con:
         con.execute("INSERT INTO brackets VALUES (?,?,?,?,?,?)", (A, NOW, NOW, 20, -120, zlib.compress(json.dumps(data).encode())))
     overall(con)
     con.close()
     r = api.get(f"/api/brackets/{A.upper().replace('0X', '0x')}").json()
+    assert r["verdicts"]["all"]["cells"]["2,3"]["v"] in ("copy", "reduce", "skip", "few")
     assert r["windows"]["30d"]["2,3"][2] == -150 and r["size_bands"][2] == "$10–100" and r["price_bands"][3] == "60–85¢"
     assert api.get(f"/api/brackets/{B}").status_code == 404
     o = api.get("/api/brackets-overall").json()
-    assert o["wallets"] == 1 and o["windows"]["all"]["2,3"] == {"sum": [15, 1000, -150, 10, 5, 0, 1000, 1400], "wallets": 1, "leaking": 1}
+    assert o["wallets"] == 1 and o["windows"]["all"]["2,3"] == {"sum": [15, 1000, -150, 10, 5, 0, 1000, 1400, 8, 4, 700, 1000], "wallets": 1, "leaking": 1}
+
+
+def test_band_verdicts_endpoint(api, tmp_path):
+    import sqlite3
+
+    from wallet_tracker.history.verdicts import SCHEMA
+
+    assert api.get("/api/band-verdicts").status_code == 503  # not built yet
+    con = sqlite3.connect(tmp_path / "verdicts.db")
+    con.executescript(SCHEMA)
+    with con:
+        con.executemany("INSERT INTO verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            (A, "all", 1, "directional", 500, 9000, 1200, 2000, 800, 4000, 1, 2, 1, 3, 0, "2,2", "3,3"),
+            (B, "all", 0, None, 50, 900, -100, 50, 150, 300, 0, 1, 1, 1, 0, None, "3,3"),
+        ])
+        con.execute("INSERT INTO meta VALUES ('built_at', '123')")
+    con.close()
+    r = api.get("/api/band-verdicts").json()
+    assert [x["wallet"] for x in r["rows"]] == [A] and r["total"]["wallets"] == 1 and r["built_at"] == 123
+    r = api.get("/api/band-verdicts?scope=all&sort=gain&desc=false").json()
+    assert [x["wallet"] for x in r["rows"]] == [B, A] and r["total"]["with_skip"] == 2
+    assert api.get("/api/band-verdicts?sort=nope").status_code == 400

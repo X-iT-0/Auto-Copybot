@@ -11,8 +11,13 @@ Definitions:
   price for shares sold before) - its cost. An order is won when that is above 0. Orders whose position is not settled
   yet are counted as "open" (in count and money, not in PnL or win rate);
 - an order belongs to a period by the time it was placed;
-- every cell: [orders, money in $, PnL $ (settled orders), won, lost, open, money in settled orders $, shares bought].
-  Return = PnL / money in settled orders; average price = money in / shares; edge = win rate - average price.
+- every cell: [orders, money in $, PnL $ (settled orders), won, lost, open, money in settled orders $, shares bought,
+  held won, held lost, held money in $, held shares]. Return = PnL / money in settled orders; average price = money in /
+  shares;
+- "held" orders are those whose position was never sold or merged and whose market resolved, so they show the chance of
+  the bet winning, not of a resale at a profit. Held won = the outcome paid more than 50c a share, held lost = less (a 50-50
+  resolution counts in neither). Resolution win rate = held won / (held won + held lost); edge = that win rate - the
+  average price of the held orders (held money in / held shares).
 """
 from __future__ import annotations
 
@@ -25,12 +30,13 @@ from collections import defaultdict
 from .timeline import DAY, EPS, positions
 
 WINDOWS = (1, 3, 7, 14, 30, 60, 90, None)  # None = all time
-SIZE_EDGES = [1, 10, 100, 500, 2000, 10000]
-SIZE_LABELS = ["<$1", "$1–10", "$10–100", "$100–500", "$500–2k", "$2k–10k", "$10k+"]
+# Finer above $500 because those bands decide what a copy can afford with a small balance.
+SIZE_EDGES = [1, 10, 100, 500, 1000, 2000, 5000, 10000]
+SIZE_LABELS = ["<$1", "$1–10", "$10–100", "$100–500", "$500–1k", "$1k–2k", "$2k–5k", "$5k–10k", "$10k+"]
 PRICE_EDGES = [0.10, 0.30, 0.60, 0.85, 0.95]
 PRICE_LABELS = ["1–10¢", "10–30¢", "30–60¢", "60–85¢", "85–95¢", "95–100¢"]
-N, USD, PNL, WON, LOST, OPEN, USD_SETTLED, SHARES = range(8)
-WIDTH = 8
+N, USD, PNL, WON, LOST, OPEN, USD_SETTLED, SHARES, H_WON, H_LOST, H_USD, H_SHARES = range(12)
+WIDTH = 12
 
 
 def wkey(d) -> str:
@@ -57,13 +63,17 @@ def compute(rows: list[dict], markets: dict, now: int | None = None) -> dict:
     now = now or int(time.time())
     pos, _ = positions(rows, markets)
     per_share = {(p["cid"], p["outcome"]): (p["value"] / p["shares"] if p["value"] is not None and p["shares"] > EPS else None) for p in pos}
-    out: dict = {wkey(d): defaultdict(lambda: [0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0]) for d in WINDOWS}
+    # positions held untouched to resolution: their value per share is the resolution payout
+    held = {(p["cid"], p["outcome"]) for p in pos
+            if p["settled"] in ("market", "redeem") and p["shares"] > EPS and p["out_shares"] <= 0.001 * p["shares"]}
+    out: dict = {wkey(d): defaultdict(lambda: [0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0, 0, 0, 0.0, 0.0]) for d in WINDOWS}
     cut = [(wkey(d), now - d * DAY if d else None) for d in WINDOWS]
     for ts, cid, o, usd, sh in orders(rows):
         price = usd / sh
         key = f"{bisect.bisect_right(SIZE_EDGES, usd)},{bisect.bisect_right(PRICE_EDGES, price)}"
         v = per_share.get((cid, o))
         pnl = None if v is None else sh * v - usd
+        res = None if (cid, o) not in held or v is None or abs(v - 0.5) < 0.05 else v > 0.5  # True won, False lost
         for name, since in cut:
             if since is not None and ts < since:
                 continue
@@ -77,7 +87,11 @@ def compute(rows: list[dict], markets: dict, now: int | None = None) -> dict:
                 c[PNL] += pnl
                 c[USD_SETTLED] += usd
                 c[WON if pnl > 0 else LOST] += 1
-    return {w: {k: [c[0], round(c[1], 2), round(c[2], 2), c[3], c[4], c[5], round(c[6], 2), round(c[7], 2)] for k, c in cells.items()} for w, cells in out.items() if cells}
+            if res is not None:
+                c[H_WON if res else H_LOST] += 1
+                c[H_USD] += usd
+                c[H_SHARES] += sh
+    return {w: {k: [round(x, 2) if isinstance(x, float) else x for x in c] for k, c in cells.items()} for w, cells in out.items() if cells}
 
 
 SCHEMA = """
@@ -97,6 +111,7 @@ CREATE TABLE IF NOT EXISTS overall (
     leaking  INTEGER NOT NULL,   -- of those, wallets losing money in this cell
     PRIMARY KEY (win, cell)
 );
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 
 _MK: dict = {}
@@ -134,6 +149,13 @@ def run(data_dir, procs: int = 12, limit: int | None = None, report: float = 60.
     out = sqlite3.connect(data_dir / "brackets.db", timeout=60)
     out.execute("PRAGMA journal_mode=WAL")
     out.executescript(SCHEMA)
+    bands = json.dumps([SIZE_EDGES, PRICE_EDGES, WIDTH])  # bands or cell layout changed -> rebuild
+    old = out.execute("SELECT value FROM meta WHERE key='bands'").fetchone()
+    if old is None or old[0] != bands:  # the bands or the cell layout changed: every stored wallet is keyed by the old bands, rebuild all
+        with out:
+            out.execute("DELETE FROM brackets")
+            out.execute("DELETE FROM overall")
+            out.execute("INSERT OR REPLACE INTO meta VALUES ('bands', ?)", (bands,))
     built = dict(out.execute("SELECT wallet, hist_at FROM brackets"))
     h = sqlite3.connect(f"file:{data_dir / 'history_full.db'}?mode=ro", uri=True, check_same_thread=False)
     todo = [(w, at) for w, at in h.execute("SELECT wallet, fetched_at FROM hist WHERE error IS NULL AND skipped IS NULL AND rows > 0") if built.get(w) != at]
@@ -178,7 +200,7 @@ def run(data_dir, procs: int = 12, limit: int | None = None, report: float = 60.
 
 def overall(db) -> None:
     """Sum every wallet's cells, and count per cell how many wallets lose money there (the bands that usually leak)."""
-    tot: dict = defaultdict(lambda: [0, 0.0, 0.0, 0, 0, 0, 0.0, 0.0])
+    tot: dict = defaultdict(lambda: [0] * WIDTH)
     wal: dict = defaultdict(lambda: [0, 0])
     for (blob,) in db.execute("SELECT data FROM brackets"):
         for win, cells in json.loads(zlib.decompress(blob)).items():

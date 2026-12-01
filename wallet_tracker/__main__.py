@@ -13,6 +13,10 @@
     strategy [--procs 8]                           plan v2 stage 2: strategy profile of the stage-1 candidates
     resolutions [--procs 12]                       market resolutions from every loaded wallet's redeems
     brackets [--procs 12]                          per-wallet stats by bet size x price, 1d..all
+    verdicts [--procs 12]                          copy / reduce / skip per wallet and band (after brackets)
+    stage4 [--procs 12]                            copy replay of the shortlist at $1,000 per wallet -> stage4.db
+    walkforward [--procs 12] [--limit N]           pick wallets on past dates by evidence, copy 14 days -> walkforward.db
+    candidates [--procs 12]                        copy / observe list judged on evidence today, any age -> candidates.db
 """
 
 from __future__ import annotations
@@ -267,6 +271,38 @@ def cmd_brackets(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_verdicts(args: argparse.Namespace) -> int:
+    """Copy verdict per wallet and bet size x price band (copy / reduce / skip) from brackets.db -> verdicts.db."""
+    from .history.verdicts import run
+
+    run(args.db.parent, procs=args.procs)
+    return 0
+
+
+def cmd_stage4(args: argparse.Namespace) -> int:
+    """Stage 4 of plan v2: replay copying the shortlist at $1,000 per wallet, ratio chosen on the earlier 60 days -> stage4.db."""
+    from .copycheck.stage4 import run
+
+    run(args.db.parent, procs=args.procs)
+    return 0
+
+
+def cmd_walkforward(args: argparse.Namespace) -> int:
+    """Walk-forward test: wallets picked every 7 days over the last 90 on what was known then, copied for 14 days -> walkforward.db."""
+    from .copycheck.walkforward import run
+
+    run(args.db.parent, procs=args.procs, limit=args.limit)
+    return 0
+
+
+def cmd_candidates(args: argparse.Namespace) -> int:
+    """The copy and observe lists, every recently active wallet judged on its evidence today, whatever its age -> candidates.db."""
+    from .copycheck.walkforward import candidates
+
+    candidates(args.db.parent, procs=args.procs)
+    return 0
+
+
 def cmd_strategy(args: argparse.Namespace) -> int:
     """Stage 2 of plan v2: strategy profile (hedge, martingale, all-in, specialist...) of the stage-1 candidates -> strategy.db."""
     from .history.strategy import run
@@ -356,6 +392,23 @@ def main(argv: list[str] | None = None) -> int:
     bk.add_argument("--procs", type=int, default=12)
     bk.add_argument("--limit", type=int, help="build at most this many wallets")
     bk.set_defaults(func=cmd_brackets)
+    vd = sub.add_parser("verdicts", help="copy / reduce / skip per wallet and bet size x price band")
+    vd.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; verdicts.db is kept next to it")
+    vd.add_argument("--procs", type=int, default=12)
+    vd.set_defaults(func=cmd_verdicts)
+    s4 = sub.add_parser("stage4", help="copy replay of the shortlist at $1,000 per wallet")
+    s4.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; stage4.db is kept next to it")
+    s4.add_argument("--procs", type=int, default=12)
+    s4.set_defaults(func=cmd_stage4)
+    wfp = sub.add_parser("walkforward", help="pick wallets on past dates by evidence (any age), copy each for 14 days")
+    wfp.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; walkforward.db is kept next to it")
+    wfp.add_argument("--procs", type=int, default=12)
+    wfp.add_argument("--limit", type=int, help="test at most this many wallets")
+    wfp.set_defaults(func=cmd_walkforward)
+    cd = sub.add_parser("candidates", help="copy / observe list judged on evidence today, any age")
+    cd.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; candidates.db is kept next to it")
+    cd.add_argument("--procs", type=int, default=12)
+    cd.set_defaults(func=cmd_candidates)
     bt = sub.add_parser("bot", help="paper bot kill switch (the bot runs inside `live`)")
     bt.add_argument("--db", type=Path, default=DEFAULT_DB)
     g = bt.add_mutually_exclusive_group(required=True)
