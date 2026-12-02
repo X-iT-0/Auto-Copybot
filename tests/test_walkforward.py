@@ -79,3 +79,42 @@ def test_money_evidence_covers_a_reseller():
     rows.sort(key=lambda r: r["ts"])
     e = ev(rows, mk)
     assert e["held"] == 0 and e["finished"] == 40 and e["money_z"] > 3 and kept(e)
+
+
+def test_resume_picks_are_buys_after_a_pause_in_the_window():
+    from wallet_tracker.copycheck.walkforward import resumes
+
+    now = 200 * DAY
+    buys = [(now - 100 * DAY, 1, .5), (now - 60 * DAY, 1, .5), (now - 59 * DAY, 1, .5), (now - 30 * DAY, 1, .5), (now - 5 * DAY, 1, .5)]
+    # -60d ends a 40-day pause (in the window), -59d is no pause, -30d ends a 29-day pause, -5d is too late to score 14 days
+    assert resumes(buys, now) == [now - 60 * DAY, now - 30 * DAY]
+
+
+def test_pause_rule_sizes_by_pause_length():
+    from wallet_tracker.copycheck.walkforward import apply_pause_rule, last_return, size_on_return
+
+    assert size_on_return(3 * DAY, DAY) == 1.0
+    assert size_on_return(10 * DAY, 2 * DAY) == 0.5 and size_on_return(10 * DAY, 20 * DAY) == 1.0
+    assert size_on_return(40 * DAY, 2 * DAY) is None
+    now = 300 * DAY
+    buys = [(now - 100 * DAY, 1, .5), (now - 90 * DAY, 1, .5), (now - 50 * DAY, 1, .5), (now - 3 * DAY, 1, .5)]
+    assert last_return(buys, now) == (now - 3 * DAY, 47 * DAY)
+    # back from a 47-day pause with no proven trades since: observe
+    s, size, info = apply_pause_rule("copy", [], {}, buys, now)
+    assert s == "observe" and info["pause_days"] == 47
+    # back from a 12-day pause 3 days ago: half size
+    s, size, info = apply_pause_rule("copy", [], {}, buys[:2] + [(now - 15 * DAY, 1, .5), (now - 3 * DAY, 1, .5)], now)
+    assert s == "copy" and size == 0.5
+    assert apply_pause_rule("observe", [], {}, buys, now)[0] == "observe"
+
+
+def test_checks_list_each_condition_of_the_copy_rule():
+    from wallet_tracker.copycheck.walkforward import checks
+
+    e = {"held": 40, "edge": 0.2, "z": 6.0, "money_z": 1.0, "finished": 45, "pnl": 900, "pnl_30": -5, "share_95": 0.6}
+    cs = {c["id"]: c for c in checks(e, "back after a 40-day pause: observed until its new trades prove it")}
+    assert list(cs) == ["profit", "evidence", "recent", "price95", "pause"]
+    assert cs["profit"]["passed"] and cs["evidence"]["passed"] and "40 bets" in cs["evidence"]["value"]
+    assert not cs["recent"]["passed"] and not cs["price95"]["passed"] and not cs["pause"]["passed"]
+    seller = checks({**e, "z": -3.0, "money_z": 6.0, "pnl_30": 5, "share_95": 0.1})
+    assert all(c["passed"] for c in seller) and "money z 6.0" in seller[1]["value"]

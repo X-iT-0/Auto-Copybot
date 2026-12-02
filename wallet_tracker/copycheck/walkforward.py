@@ -10,6 +10,8 @@ before T (resolved, or sold out of) and orders placed before T:
 - age (days since its first activity), active days in the 30 days before T, share of buy money at 95c+.
 - money evidence: per finished position, return r = PnL / cost (capped at 10x); money_z = mean r / its standard error.
   It covers wallets that make money by selling before resolution or by sizing, whose held bets understate them.
+Paused wallets: every buy that ends a pause of 7+ days (in the same window) is also a pick, judged on what was known just
+before that buy and copied from it, so a wallet's return after a pause is measured, not assumed.
 A wallet is kept for scoring when, on T: 10+ held bets with z >= 1.5, or 10+ finished positions with money_z >= 1.5;
 realized PnL > 0; and a buy in the 7 days before T.
 These are deliberately loose: the analysis slices the results by stricter evidence to find where copying starts to pay.
@@ -32,6 +34,7 @@ STEP = 7 * DAY
 FIRST = 90 * DAY
 LAST = 14 * DAY
 MIN_HELD, MIN_Z, RECENT = 10, 1.5, 7 * DAY
+PAUSE = 7 * DAY  # a buy after this long without one is a "resume" pick
 
 
 def dates(now: int) -> list[int]:
@@ -117,12 +120,24 @@ def evidence(pos: list[dict], markets: dict, buys: list[tuple], first_ts: int, T
     return Evidence(pos, markets, buys, first_ts).at(T)
 
 
-def kept(e: dict) -> bool:
-    """Loose: either kind of evidence (bets held to resolution, or money returned over finished positions)."""
+def kept(e: dict, recent: bool = True) -> bool:
+    """Loose: either kind of evidence (bets held to resolution, or money returned over finished positions); with
+    recent=True also a buy in the 7 days before (dated picks; a resume pick is a buy after a pause by definition)."""
     held_ok = e["held"] >= MIN_HELD and e["z"] is not None and e["z"] >= MIN_Z
     money_ok = e["finished"] >= MIN_HELD and e["money_z"] is not None and e["money_z"] >= MIN_Z
-    return ((held_ok or money_ok) and e["pnl"] > 0
-            and e["last_buy_gap_days"] is not None and e["last_buy_gap_days"] * DAY <= RECENT)
+    if not ((held_ok or money_ok) and e["pnl"] > 0):
+        return False
+    return not recent or (e["last_buy_gap_days"] is not None and e["last_buy_gap_days"] * DAY <= RECENT)
+
+
+def resumes(buys: list[tuple], now: int) -> list[int]:
+    """Times the wallet bought again after a pause of PAUSE or more, inside the test window (90 to 14 days ago)."""
+    out, prev = [], None
+    for ts, _, _ in buys:
+        if prev is not None and ts - prev >= PAUSE and now - FIRST <= ts <= now - LAST:
+            out.append(ts)
+        prev = ts
+    return out
 
 
 def daily_open_peak(us: list[tuple], markets: dict, end: int) -> dict:
@@ -196,17 +211,21 @@ def wallet(rows: list[dict], markets: dict, now: int) -> list[dict]:
     pos, _ = positions(rows, markets)
     buys = sorted((r["ts"], r["usdc"], r["price"]) for r in rows if r["type"] == "TRADE" and r["side"] == "BUY" and r["size"] > 0)
     ev = Evidence(pos, markets, buys, rows[0]["ts"])
-    keep = [(T, e) for T in dates(now) if rows[0]["ts"] < T for e in (ev.at(T),) if kept(e)]
+    keep = [(T, "date", e) for T in dates(now) if rows[0]["ts"] < T for e in (ev.at(T),) if kept(e)]
+    # paused wallets: judged just before the buy that ends a pause of 7+ days, copied from that buy
+    keep += [(R, "resume", e) for R in resumes(buys, now) for e in (ev.at(R),) if kept(e, recent=False)]
     if not keep:
         return []
+    keep.sort(key=lambda x: x[0])
     us_all = units(rows, keep[0][0] - 60 * DAY, now, True)
     peak = daily_open_peak(us_all, markets, now)
-    return [{"T": T, **e, **score(rows, markets, T, now, us_all, peak)} for T, e in keep]
+    return [{"T": T, "kind": k, **e, **score(rows, markets, T, now, us_all, peak)} for T, k, e in keep]
 
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS picks (
     wallet TEXT NOT NULL, T INTEGER NOT NULL,
+    kind TEXT NOT NULL,           -- date: picked on a decision date; resume: picked at the buy that ended a pause of 7+ days
     held INTEGER, edge REAL, z REAL, money_z REAL, mean_ret REAL, pnl REAL, pnl_30 REAL, roi REAL, finished INTEGER, age_days REAL,
     active_30 INTEGER, last_buy_gap_days REAL, share_95 REAL, buy_money REAL,
     copy_pnl REAL, copy_open REAL, copy_money REAL, copy_peak REAL, copy_skip REAL, copy_dd REAL, copy_positions INTEGER,
@@ -292,17 +311,17 @@ def run(data_dir, procs: int = 12, limit: int | None = None) -> dict:
                 print(f"walkforward | {w}: {err}", flush=True)
                 continue
             for x in res:
-                batch.append((w, x["T"], *[x[c] for c in COLS]))
+                batch.append((w, x["T"], x["kind"], *[x[c] for c in COLS]))
             picks += len(res)
             if len(batch) >= 2000:
-                out.executemany(f"INSERT INTO picks VALUES ({','.join('?' * (2 + len(COLS)))})", batch)
+                out.executemany(f"INSERT INTO picks VALUES ({','.join('?' * (3 + len(COLS)))})", batch)
                 out.commit()
                 batch = []
             if time.time() - last >= 60:
                 last = time.time()
                 print(f"walkforward | {done:,} of {len(todo):,}, {picks:,} picks, {errors} errors, {done / (time.time() - t0) * 60:,.0f}/min", flush=True)
     if batch:
-        out.executemany(f"INSERT INTO picks VALUES ({','.join('?' * (2 + len(COLS)))})", batch)
+        out.executemany(f"INSERT INTO picks VALUES ({','.join('?' * (3 + len(COLS)))})", batch)
     out.commit()
     out.close()
     tmp.replace(data_dir / "walkforward.db")
@@ -341,9 +360,84 @@ def status(e: dict) -> str | None:
     return None
 
 
+def checks(e: dict, note: str | None = None) -> list[dict]:
+    """The copy rule as a checklist for one wallet: each condition with its value, the threshold and pass/fail.
+    A copy wallet passes all of them; an observed one shows what it still misses."""
+    z, mz = e.get("z"), e.get("money_z")
+    held_ok = e["held"] >= COPY_RULE["min_n"] and (z or -99) >= COPY_RULE["min_z"] and (e["edge"] or 0) >= COPY_RULE["min_edge"]
+    money_ok = e["finished"] >= COPY_RULE["min_n"] and (mz if mz is not None else -99) >= COPY_RULE["min_z"]
+    held_txt = f"{e['held']} bets held to resolution, z {z:.1f}, edge {e['edge'] * 100:+.1f}¢" if z is not None and e["edge"] is not None else f"{e['held']} bets held to resolution"
+    money_txt = f"{e['finished']} finished positions, money z {mz:.1f}" if mz is not None else f"{e['finished']} finished positions"
+    out = [
+        {"id": "profit", "label": "Profitable over its whole history", "rule": "realized PnL above $0", "value": e["pnl"], "passed": e["pnl"] > 0},
+        {"id": "evidence", "label": "Proven edge, not luck",
+         "rule": f"{COPY_RULE['min_n']}+ bets held to resolution with z ≥ {COPY_RULE['min_z']:.0f} and edge ≥ {COPY_RULE['min_edge'] * 100:.0f}¢, "
+                 f"or {COPY_RULE['min_n']}+ finished positions with money z ≥ {COPY_RULE['min_z']:.0f}",
+         "value": held_txt if held_ok else money_txt if money_ok else held_txt if (z or -99) >= (mz if mz is not None else -99) else money_txt,
+         "passed": held_ok or money_ok},
+        {"id": "recent", "label": "Not losing in the last 30 days", "rule": "realized PnL over 30 days ≥ $0", "value": e["pnl_30"], "passed": e["pnl_30"] >= 0},
+        {"id": "price95", "label": "Not a 95¢+ collector", "rule": f"under {COPY_RULE['max_share_95']:.0%} of its buy money at 95¢ or more",
+         "value": e["share_95"], "passed": (e["share_95"] or 0) < COPY_RULE["max_share_95"]},
+    ]
+    long_pause = bool(note and "observed until" in note)
+    out.append({"id": "pause", "label": "Not back from a long pause", "rule": "a wallet back after 30+ days idle must prove itself again on its new trades",
+                "value": note, "passed": not long_pause})
+    return out
+
+
+# After a pause (walk-forward of 1 Dec 2026, 509 picks of wallets back from a pause of 7+ days, against 5,959 active
+# ones): back after 7-30 days, a trimmed +$11 to +$16 a pick and 57-59% profitable, against +$86 and 67% for active
+# wallets; back after 30+ days, under half profitable. Decision of 1 Dec 2026:
+SHORT_PAUSE, LONG_PAUSE, HALF_DAYS = 7 * DAY, 30 * DAY, 14 * DAY
+
+
+def size_on_return(pause_s: float, since_return_s: float) -> float | None:
+    """The copy size of a listed wallet that trades after a pause: 1 = full; 0.5 for the first 14 days back from a
+    7-30 day pause; None = not copied (back from 30+ days: observe until its new trades prove it again)."""
+    if pause_s >= LONG_PAUSE:
+        return None
+    if pause_s >= SHORT_PAUSE and since_return_s < HALF_DAYS:
+        return 0.5
+    return 1.0
+
+
+def last_return(buys: list[tuple], now: int) -> tuple[int, float] | None:
+    """The latest buy that ended a pause of 7+ days: (its time, the pause in seconds), or None."""
+    for i in range(len(buys) - 1, 0, -1):
+        if buys[i][0] <= now and buys[i][0] - buys[i - 1][0] >= SHORT_PAUSE:
+            return buys[i][0], buys[i][0] - buys[i - 1][0]
+    return None
+
+
+def apply_pause_rule(s: str | None, pos: list[dict], markets: dict, buys: list[tuple], now: int) -> tuple[str | None, float, dict]:
+    """(status, size, pause info) after the pause rule: a copy wallet back from 30+ days stays on observe until its trades
+    since coming back meet the copy rule on their own; one back from 7-30 days is copied at half size for 14 days."""
+    ret = last_return(buys, now)
+    info = {"pause_days": None, "returned_at": None, "note": None}
+    if ret is None or s != "copy":
+        return s, 1.0, info
+    at, pause = ret
+    info.update(pause_days=round(pause / DAY, 1), returned_at=at)
+    if pause >= LONG_PAUSE:
+        since = Evidence([p for p in pos if p["open_ts"] >= at], markets, [b for b in buys if b[0] >= at], at).at(now + 1)
+        if status(since) != "copy":
+            info["note"] = f"back after a {pause / DAY:.0f}-day pause: observed until its new trades prove it"
+            return "observe", 1.0, info
+        info["note"] = f"back after a {pause / DAY:.0f}-day pause and proven again"
+        return s, 1.0, info
+    size = size_on_return(pause, now - at)
+    if size == 0.5:
+        info["note"] = f"back after a {pause / DAY:.0f}-day pause: half size until {time.strftime('%Y-%m-%d', time.gmtime(at + HALF_DAYS))}"
+    return s, size, info
+
+
 CANDIDATES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS candidates (
     wallet TEXT PRIMARY KEY, status TEXT NOT NULL,   -- copy | observe
+    size REAL NOT NULL,           -- copy size now: 1 full, 0.5 half (back from a 7-30 day pause, for 14 days)
+    pause_days REAL,              -- the pause its latest return ended (7+ days), if any
+    returned_at INTEGER,          -- when that return was
+    note TEXT,                    -- why the pause rule changed its status or size
     held INTEGER, edge REAL, z REAL, money_z REAL, mean_ret REAL, pnl REAL, pnl_30 REAL, roi REAL, finished INTEGER,
     age_days REAL, active_30 INTEGER, last_buy_gap_days REAL, share_95 REAL, buy_money REAL
 );
@@ -365,8 +459,11 @@ def _now_one(args: tuple) -> tuple:
         pos, _ = positions(rows, _MK)
         buys = sorted((x["ts"], x["usdc"], x["price"]) for x in rows if x["type"] == "TRADE" and x["side"] == "BUY" and x["size"] > 0)
         e = Evidence(pos, _MK, buys, rows[0]["ts"]).at(now + 1)
-        s = status(e)
-        return w, (s, e) if s else None, None
+        s, size, info = apply_pause_rule(status(e), pos, _MK, buys, now)
+        if s:
+            return w, (s, e, size, info), None
+        # not on a list: why, for the counts on the Copy wallets page
+        return w, ("none", "loss" if e["pnl"] <= 0 else "few" if max(e["held"], e["finished"]) < OBSERVE_RULE["min_n"] else "weak"), None
     except Exception as ex:  # noqa: BLE001
         return w, None, f"{type(ex).__name__}: {ex}"[:300]
 
@@ -392,15 +489,22 @@ def candidates(data_dir, procs: int = 12) -> dict:
     t0 = time.time()
     print(f"candidates | {len(todo):,} wallets active in the last {SCAN_DAYS} days", flush=True)
     n = {"copy": 0, "observe": 0, "errors": 0}
+    excluded = {"scanned": len(todo), "loss": 0, "few": 0, "weak": 0, "empty": 0}
     with Pool(procs, initializer=_init, initargs=(paths, data_dir / "history_full.db")) as pool:
         for w, res, err in pool.imap_unordered(_now_one, [(w, now) for w in todo], chunksize=16):
             if err:
                 n["errors"] += 1
                 print(f"candidates | {w}: {err}", flush=True)
-            elif res:
-                s, e = res
+            elif res is None:
+                excluded["empty"] += 1
+            elif res[0] == "none":
+                excluded[res[1]] += 1
+            else:
+                s, e, size, info = res
                 n[s] += 1
-                out.execute(f"INSERT INTO candidates VALUES (?,?,{','.join('?' * len(EV_COLS))})", (w, s, *[e[c] for c in EV_COLS]))
+                out.execute(f"INSERT INTO candidates VALUES (?,?,?,?,?,?,{','.join('?' * len(EV_COLS))})",
+                            (w, s, size, info["pause_days"], info["returned_at"], info["note"], *[e[c] for c in EV_COLS]))
+    out.execute("INSERT INTO meta VALUES ('excluded', ?)", (json.dumps(excluded),))
     out.commit()
     out.close()
     tmp.replace(data_dir / "candidates.db")

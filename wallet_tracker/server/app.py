@@ -510,7 +510,8 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
                     verdicts.setdefault(win, {})[cell] = {"copy": c, "reduce": r, "skip": sk, "few": f, "copy_pnl": cp, "skip_pnl": sp}
         return {"wallets": n, **brackets_bands(), "windows": windows, "verdicts": verdicts}
 
-    VERDICT_SORTS = {"kept_pnl": "kept_pnl", "gain": "gain", "pnl": "pnl", "copy": "n_copy", "skip": "n_skip", "orders": "orders", "usd": "usd"}
+    VERDICT_SORTS = {"kept_pnl": "kept_pnl", "gain": "gain", "pnl": "pnl", "copy": "n_copy", "skip": "n_skip", "orders": "orders", "usd": "usd",
+                     "gap": "gap_days"}
 
     @app.get("/api/band-verdicts")
     def band_verdicts(win: str = "all", scope: str = "shortlist", sort: str = "kept_pnl", desc: bool = True,
@@ -531,12 +532,94 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
         cols = "wallet, shortlist, type, orders, usd, pnl, kept_pnl, gain, skip_usd, n_copy, n_reduce, n_skip, n_few, n_suspect, best, worst"
         with closing(sqlite3.connect(f"file:{verdicts_path.as_posix()}?mode=ro", uri=True, timeout=30)) as con:
             con.row_factory = sqlite3.Row
+            have = {r[1] for r in con.execute("PRAGMA table_info(verdicts)")}
+            if "size" in have:  # pause status from the candidate lists (older verdicts.db files lack it)
+                cols += ", list, size, gap_days, pause_days, note"
+            elif sort == "gap":
+                raise HTTPException(400, "rebuild verdicts.db to sort by pause: python -m wallet_tracker verdicts")
             tot = dict(con.execute(f"SELECT COUNT(*) AS wallets, COALESCE(SUM(pnl), 0) AS pnl, COALESCE(SUM(kept_pnl), 0) AS kept_pnl, "
                                    f"SUM(n_skip > 0) AS with_skip, SUM(n_copy > 0) AS with_copy, SUM(n_suspect > 0) AS with_suspect FROM verdicts WHERE {w}", args).fetchone())
             rows = [dict(r) for r in con.execute(f"SELECT {cols} FROM verdicts WHERE {w} ORDER BY {VERDICT_SORTS[sort]} {'DESC' if desc else 'ASC'}, wallet "
                                                  f"LIMIT ? OFFSET ?", [*args, limit, offset])]
             built = con.execute("SELECT value FROM meta WHERE key = 'built_at'").fetchone()
         return {"win": win, "scope": scope, "sort": sort, "total": tot, "rows": rows, "built_at": int(built[0]) if built else None, **brackets_bands()}
+
+    candidates_path = db_path.parent / "candidates.db"
+    # Rank score inside each list: the mean percentile of the wallet's 30-day PnL and its days active of the last 30.
+    # Walk-forward after the full rebuild of 1 Dec 2026 (6,168 copy picks on 11 dates): bottom fifth by this score a trimmed +$9 a pick
+    # and 62% profitable, top fifth +$207 and 73%; the top 25 per date +$458 and 78%.
+    CAND_SELECT = """
+        SELECT *, ROUND(50 * (PERCENT_RANK() OVER (PARTITION BY status ORDER BY pnl_30)
+                            + PERCENT_RANK() OVER (PARTITION BY status ORDER BY COALESCE(active_30, 0))), 1) AS score,
+               MAX(COALESCE(z, -99), COALESCE(money_z, -99)) AS strength
+        FROM candidates"""
+    CAND_LISTS = {"copy": "status = 'copy' AND size >= 1", "half": "status = 'copy' AND size < 1", "observe": "status = 'observe'"}
+    CAND_SORTS = {"score": "score", "pnl": "pnl", "pnl_30": "pnl_30", "roi": "roi", "strength": "strength", "active_30": "active_30",
+                  "gap": "last_buy_gap_days", "finished": "finished", "held": "held", "edge": "edge"}
+
+    def candidates_connect() -> sqlite3.Connection:
+        if not candidates_path.exists():
+            raise HTTPException(503, "The copy lists have not been built yet. Run: python -m wallet_tracker candidates")
+        con = sqlite3.connect(f"file:{candidates_path.as_posix()}?mode=ro", uri=True, timeout=10)
+        con.row_factory = sqlite3.Row
+        return con
+
+    def m0112_opinion(wallets: list[str]) -> dict:
+        """The M0112 model's view of these wallets (second opinion): status and chance of profit."""
+        if not wallets or not m0112_path.exists():
+            return {}
+        with closing(sqlite3.connect(f"file:{m0112_path.as_posix()}?mode=ro", uri=True, timeout=10)) as con:
+            q = f"SELECT wallet, status, safety, json_extract(report, '$.exp_ret') FROM scores WHERE wallet IN ({','.join('?' * len(wallets))})"
+            return {w: {"status": s, "chance": p, "exp_ret": r} for w, s, p, r in con.execute(q, wallets)}
+
+    def candidate_out(d: dict, built: int) -> dict:
+        from ..copycheck.walkforward import checks
+
+        d["checks"] = checks(d, d.get("note"))
+        d["missing"] = [c["id"] for c in d["checks"] if not c["passed"]]
+        d["last_buy"] = built - d["last_buy_gap_days"] * 86400 if d.get("last_buy_gap_days") is not None else None
+        d["list"] = "observe" if d["status"] == "observe" else "half" if d["size"] < 1 else "copy"
+        return d
+
+    @app.get("/api/candidates")
+    def candidates_list(show: str = "copy", sort: str = "score", desc: bool = True, q: str = "",
+                        limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)) -> dict:
+        """The copy lists: copy at full size, copy at half size (back from a 7-30 day pause), observe. With every rule
+        check per wallet, the rank score, counts per list and why the other scanned wallets are on no list."""
+        if show not in CAND_LISTS or sort not in CAND_SORTS:
+            raise HTTPException(400, "unknown list or sort")
+        with closing(candidates_connect()) as con:
+            meta = dict(con.execute("SELECT key, value FROM meta").fetchall())
+            built = int(meta.get("built_at", 0))
+            counts = {k: con.execute(f"SELECT COUNT(*) FROM candidates WHERE {w}").fetchone()[0] for k, w in CAND_LISTS.items()}
+            where, args = CAND_LISTS[show], []
+            if q:
+                where += " AND wallet LIKE ?"
+                args.append(q.lower().strip() + "%")
+            total = con.execute(f"SELECT COUNT(*) FROM candidates WHERE {where}", args).fetchone()[0]
+            col = CAND_SORTS[sort]
+            rows = [dict(r) for r in con.execute(f"SELECT * FROM ({CAND_SELECT}) WHERE {where} ORDER BY {col} IS NULL, {col} {'DESC' if desc else 'ASC'}, wallet "
+                                                 f"LIMIT ? OFFSET ?", [*args, limit, offset])]
+        # observed wallets: which copy condition each still misses
+        missing: dict = {}
+        if show == "observe":
+            with closing(candidates_connect()) as con:
+                for r in con.execute("SELECT * FROM candidates WHERE status = 'observe'"):
+                    for m in candidate_out(dict(r), built)["missing"]:
+                        missing[m] = missing.get(m, 0) + 1
+        op = m0112_opinion([r["wallet"] for r in rows])
+        out = [{**candidate_out(r, built), "m0112": op.get(r["wallet"])} for r in rows]
+        return {"list": show, "sort": sort, "total": total, "counts": counts, "built_at": built, "rows": out, "missing": missing,
+                "excluded": json.loads(meta["excluded"]) if "excluded" in meta else None, "rule": json.loads(meta.get("rule", "null"))}
+
+    @app.get("/api/candidates/{wallet}")
+    def candidate_one(wallet: str) -> dict:
+        with closing(candidates_connect()) as con:
+            built = int((con.execute("SELECT value FROM meta WHERE key = 'built_at'").fetchone() or [0])[0])
+            r = con.execute(f"SELECT * FROM ({CAND_SELECT}) WHERE wallet = ?", (wallet.lower(),)).fetchone()
+        if r is None:
+            raise HTTPException(404, "this wallet is on no copy list: no proven edge, or no profit")
+        return {**candidate_out(dict(r), built), "m0112": m0112_opinion([wallet.lower()]).get(wallet.lower())}
 
     def bots_or_503() -> dict:
         if live is None or not getattr(live, "bots", None):

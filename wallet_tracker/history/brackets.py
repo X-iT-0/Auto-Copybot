@@ -139,7 +139,7 @@ def load(db, wallet: str) -> dict | None:
     return None if r is None else {"built_at": r[0], "windows": json.loads(zlib.decompress(r[1]))}
 
 
-def run(data_dir, procs: int = 12, limit: int | None = None, report: float = 60.0) -> dict:
+def run(data_dir, procs: int = 12, limit: int | None = None, report: float = 60.0, full: bool = False) -> dict:
     """Build the brackets of every loaded wallet whose history is new or changed, then the overall table."""
     import sqlite3
     from multiprocessing import Pool
@@ -156,7 +156,8 @@ def run(data_dir, procs: int = 12, limit: int | None = None, report: float = 60.
             out.execute("DELETE FROM brackets")
             out.execute("DELETE FROM overall")
             out.execute("INSERT OR REPLACE INTO meta VALUES ('bands', ?)", (bands,))
-    built = dict(out.execute("SELECT wallet, hist_at FROM brackets"))
+    # full=True: every wallet again (e.g. after new market resolutions); else only new or changed histories
+    built = {} if full else dict(out.execute("SELECT wallet, hist_at FROM brackets"))
     h = sqlite3.connect(f"file:{data_dir / 'history_full.db'}?mode=ro", uri=True, check_same_thread=False)
     todo = [(w, at) for w, at in h.execute("SELECT wallet, fetched_at FROM hist WHERE error IS NULL AND skipped IS NULL AND rows > 0") if built.get(w) != at]
     if limit:

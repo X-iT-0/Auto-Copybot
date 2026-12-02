@@ -109,14 +109,50 @@ def test_band_verdicts_endpoint(api, tmp_path):
     con = sqlite3.connect(tmp_path / "verdicts.db")
     con.executescript(SCHEMA)
     with con:
-        con.executemany("INSERT INTO verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
-            (A, "all", 1, "directional", 500, 9000, 1200, 2000, 800, 4000, 1, 2, 1, 3, 0, "2,2", "3,3"),
-            (B, "all", 0, None, 50, 900, -100, 50, 150, 300, 0, 1, 1, 1, 0, None, "3,3"),
+        con.executemany("INSERT INTO verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            (A, "all", 1, "directional", 500, 9000, 1200, 2000, 800, 4000, 1, 2, 1, 3, 0, "2,2", "3,3", "copy", 0.5, 2.0, 12.0, "half size"),
+            (B, "all", 0, None, 50, 900, -100, 50, 150, 300, 0, 1, 1, 1, 0, None, "3,3", None, None, 40.0, None, None),
         ])
         con.execute("INSERT INTO meta VALUES ('built_at', '123')")
     con.close()
     r = api.get("/api/band-verdicts").json()
     assert [x["wallet"] for x in r["rows"]] == [A] and r["total"]["wallets"] == 1 and r["built_at"] == 123
+    assert r["rows"][0]["size"] == 0.5 and r["rows"][0]["pause_days"] == 12
+    assert [x["wallet"] for x in api.get("/api/band-verdicts?scope=all&sort=gap").json()["rows"]] == [B, A]
     r = api.get("/api/band-verdicts?scope=all&sort=gain&desc=false").json()
     assert [x["wallet"] for x in r["rows"]] == [B, A] and r["total"]["with_skip"] == 2
     assert api.get("/api/band-verdicts?sort=nope").status_code == 400
+
+
+def test_candidates_endpoints(api, tmp_path):
+    import json
+    import sqlite3
+
+    from wallet_tracker.copycheck.walkforward import CANDIDATES_SCHEMA
+
+    assert api.get("/api/candidates").status_code == 503  # not built yet
+    C = "0x" + "c" * 40
+    con = sqlite3.connect(tmp_path / "candidates.db")
+    con.executescript(CANDIDATES_SCHEMA)
+    ev = lambda pnl30, active, z, s95: (40, 0.1, z, 2.0, 0.1, 5000, pnl30, 0.2, 50, 100, active, 1.0, s95, 9000)  # noqa: E731
+    with con:
+        con.executemany("INSERT INTO candidates VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            (A, "copy", 1.0, None, None, None, *ev(900, 25, 7.0, 0.1)),
+            (B, "copy", 1.0, None, None, None, *ev(100, 5, 6.0, 0.1)),
+            (C, "copy", 0.5, 12.0, 0, "back after a 12-day pause: half size until 2026-12-10", *ev(300, 10, 5.5, 0.1)),
+            ("0x" + "d" * 40, "observe", 1.0, None, None, None, *ev(-40, 10, 4.0, 0.7)),
+        ])
+        con.execute("INSERT INTO meta VALUES ('built_at', '1000000')")
+        con.execute("INSERT INTO meta VALUES ('excluded', ?)", (json.dumps({"scanned": 10, "loss": 3, "few": 2, "weak": 1, "empty": 0}),))
+    con.close()
+    r = api.get("/api/candidates").json()
+    assert r["counts"] == {"copy": 2, "half": 1, "observe": 1} and r["excluded"]["loss"] == 3
+    assert [x["wallet"] for x in r["rows"]] == [A, B]  # by rank score: higher 30-day PnL and more active days first
+    assert r["rows"][0]["score"] > r["rows"][1]["score"] and r["rows"][0]["missing"] == [] and len(r["rows"][0]["checks"]) == 5
+    h = api.get("/api/candidates?show=half").json()["rows"][0]
+    assert h["list"] == "half" and "half size" in h["note"]
+    o = api.get("/api/candidates?show=observe").json()
+    assert o["rows"][0]["missing"] == ["evidence", "recent", "price95"] and o["missing"] == {"evidence": 1, "recent": 1, "price95": 1}
+    assert api.get(f"/api/candidates/{A.upper()}").json()["list"] == "copy"
+    assert api.get("/api/candidates/0x" + "e" * 40).status_code == 404
+    assert api.get("/api/candidates?show=nope").status_code == 400

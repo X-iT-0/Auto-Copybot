@@ -4,14 +4,15 @@ import type { BracketCell, BracketCells, CellVerdict, Verdict, VerdictOverall } 
 export const EMPTY: BracketCell = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 export const [ORDERS, USD, PNL, WON, LOST, OPEN, USD_SETTLED, SHARES, H_WON, H_LOST, H_USD, H_SHARES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
 
-export type Metric = "pnl" | "edge" | "orders" | "usd" | "verdict" | "leaking";
-export const METRICS: { key: Metric; label: string; overallOnly?: boolean }[] = [
-  { key: "pnl", label: "Realized PnL" },
-  { key: "edge", label: "Edge" },
-  { key: "orders", label: "Orders" },
-  { key: "usd", label: "Money in" },
-  { key: "verdict", label: "Copy verdict" },
-  { key: "leaking", label: "Wallets losing", overallOnly: true },
+export type Metric = "pnl" | "ret" | "edge" | "orders" | "usd" | "verdict" | "leaking";
+export const METRICS: { key: Metric; label: string; help?: string; overallOnly?: boolean }[] = [
+  { key: "pnl", label: "Realized PnL", help: "Profit or loss of the settled orders, in dollars" },
+  { key: "ret", label: "Return", help: "Realized PnL ÷ money bet on the settled orders: profit per $1 bet. +0.20 = +20%" },
+  { key: "edge", label: "Edge", help: "Bet win rate − the average price paid for those bets: how much better than the market's odds it bets" },
+  { key: "orders", label: "Orders", help: "Number of buy orders" },
+  { key: "usd", label: "Money bet", help: "Dollars spent on buy orders (price × shares, summed)" },
+  { key: "verdict", label: "Copy verdict", help: "Copy, reduce or skip per band, from its evidence" },
+  { key: "leaking", label: "Wallets losing", help: "Share of the wallets trading in a band that lose money there", overallOnly: true },
 ];
 
 export function add(a: BracketCell, b: BracketCell): BracketCell {
@@ -70,6 +71,7 @@ export function metricValue(m: Metric, c: BracketCell, leak?: { wallets: number;
   const d = derive(c);
   if (m === "pnl") return d.settled ? d.pnl : null;
   if (m === "edge") return d.edge;
+  if (m === "ret") return d.ret;
   if (m === "orders") return d.orders || null;
   if (m === "usd") return d.usd || null;
   if (m === "verdict") return null; // coloured by verdict, not by a number
@@ -87,7 +89,7 @@ export function fill(m: Metric, v: number | null, scale: number): string {
   if (v === null || !scale) return "transparent";
   const t = Math.min(1, Math.sqrt(Math.abs(v) / scale));
   const pc = Math.round(t * 100);
-  if (m === "pnl" || m === "edge") return `color-mix(in oklab, ${v >= 0 ? GAIN : LOSS} ${pc}%, ${MID})`;
+  if (m === "pnl" || m === "edge" || m === "ret") return `color-mix(in oklab, ${v >= 0 ? GAIN : LOSS} ${pc}%, ${MID})`;
   if (m === "leaking") return `color-mix(in oklab, ${LOSS} ${pc}%, ${LOW})`;
   return `color-mix(in oklab, ${GAIN} ${pc}%, ${LOW})`;
 }
@@ -95,6 +97,7 @@ export function fill(m: Metric, v: number | null, scale: number): string {
 /** The colour scale: the largest absolute value among the cells (edge is fixed at 25c, the share at 100%). */
 export function scaleOf(m: Metric, values: (number | null)[]): number {
   if (m === "edge") return 0.25;
+  if (m === "ret") return 0.5;
   if (m === "leaking" || m === "verdict") return 1;
   return Math.max(0, ...values.map((v) => Math.abs(v ?? 0)));
 }

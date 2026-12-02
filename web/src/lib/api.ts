@@ -1,6 +1,8 @@
 // The web API client: one function per route, React Query hooks around them, and the auth event that locks the app on a 401.
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import type {
+  Candidate,
+  CandidatesPage,
   AccountResponse, AccountSettings, AuthState, BandVerdictsPage, BotName, BracketsOverall, BracketsWallet, BotSettings, BotSnapshot, BotsSummary, CopyPage, CopyReport, CopySettings, CopySettingsResponse,
   M0112ModelResponse, M0112Page, M0112Wallet, RecommendedPage, Status, User, WalletPage,
 } from "./types";
@@ -53,6 +55,8 @@ export const api = {
   brackets: (wallet: string) => request<BracketsWallet>(`/api/brackets/${wallet}`),
   bracketsOverall: () => request<BracketsOverall>("/api/brackets-overall"),
   bandVerdicts: (q: BandVerdictsQuery) => request<BandVerdictsPage>(`/api/band-verdicts?${new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)]))}`),
+  candidates: (q: string) => request<CandidatesPage>(`/api/candidates?${q}`),
+  candidate: (w: string) => request<Candidate>(`/api/candidates/${w}`),
   copySettings: () => request<CopySettingsResponse>("/api/copy-settings"),
   saveCopySettings: (s: CopySettings) => request<{ settings: CopySettings }>("/api/copy-settings", json("PUT", s)),
   // sign-in
@@ -119,6 +123,10 @@ export interface BandVerdictsQuery {
 }
 export const useBandVerdicts = (q: BandVerdictsQuery) =>
   useQuery({ queryKey: ["band-verdicts", q], queryFn: () => api.bandVerdicts(q), retry: false, placeholderData: keepPreviousData });
+export const useCandidates = (q: string) =>
+  useQuery({ queryKey: ["candidates", q], queryFn: () => api.candidates(q), retry: false, placeholderData: keepPreviousData });
+export const useCandidate = (w: string | null) =>
+  useQuery({ queryKey: ["candidate", w], queryFn: () => api.candidate(w!), enabled: !!w, retry: false });
 export const useBracketsOverall = (enabled: boolean) =>
   useQuery({ queryKey: ["brackets-overall"], queryFn: api.bracketsOverall, enabled, retry: false, staleTime: 300_000 });
 

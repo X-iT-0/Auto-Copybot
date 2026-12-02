@@ -16,6 +16,7 @@ type Leak = { wallets: number; leaking: number };
 function primary(m: Metric, d: Derived, leak?: Leak): string {
   if (m === "pnl") return d.settled ? signedUsd(d.pnl) : "—";
   if (m === "edge") return signedCents(d.edge);
+  if (m === "ret") return signedPct(d.ret);
   if (m === "orders") return count(d.orders);
   if (m === "usd") return compactUsd(d.usd);
   if (m === "verdict") return "—";
@@ -70,7 +71,7 @@ export default function Brackets() {
       <div className="page-head">
         <div>
           <h1>Bet size × price</h1>
-          <p>Each buy order sorted by how much was bet and at what price. See where a wallet makes its money and where it loses it.</p>
+          <p>Each buy order sorted by how much was bet and at what price. See where a wallet makes its money and where it loses it. Money bet = dollars spent on buy orders; Return = realized PnL ÷ money bet on the orders settled so far.</p>
         </div>
       </div>
 
@@ -90,7 +91,7 @@ export default function Brackets() {
         </div>
         <div className="tabs tabs-sm" role="group" aria-label="Colour by">
           {METRICS.filter((m) => !m.overallOnly || !isWallet).map((m) => (
-            <button key={m.key} type="button" className="tab" aria-pressed={m.key === metric} onClick={() => set("metric", m.key === "pnl" ? null : m.key)}>{m.label}</button>
+            <button key={m.key} type="button" className="tab" title={m.help} aria-pressed={m.key === metric} onClick={() => set("metric", m.key === "pnl" ? null : m.key)}>{m.label}</button>
           ))}
         </div>
         <div className="tabs tabs-sm" role="group" aria-label="View">
@@ -111,8 +112,9 @@ export default function Brackets() {
 
           <div className="tiles">
             <Tile label="Buy orders" value={count(tot.orders)} sub={tot.open ? `${count(tot.open)} still open` : "all settled"} />
-            <Tile label="Money in" value={compactUsd(tot.usd)} />
-            <Tile label="Realized PnL" value={signedUsd(tot.pnl)} cls={tone(tot.pnl)} sub={tot.ret !== null ? `${signedPct(tot.ret)} on settled money` : undefined} />
+            <Tile label="Money bet" value={compactUsd(tot.usd)} sub={`${compactUsd(tot.usd / Math.max(1, tot.orders))} per order on average`} />
+            <Tile label="Realized PnL" value={signedUsd(tot.pnl)} cls={tone(tot.pnl)} sub={`${count(tot.settled)} settled orders`} />
+            <Tile label="Return (PnL ÷ money bet)" value={signedPct(tot.ret)} cls={tone(tot.ret)} sub={tot.ret !== null ? `${(tot.ret).toFixed(2)} per $1 bet on settled orders` : undefined} />
             <Tile label="Bet win rate" value={pct(tot.betWinRate)}
               sub={`${count(tot.held)} held to resolution at ${cents(tot.betAvgPrice)} · trade win rate ${pct(tot.winRate, 0)}`} />
             <Tile label="Edge" value={signedCents(tot.edge)} cls={tone(tot.edge)} sub="bet win rate − price paid for those bets" />
@@ -187,7 +189,7 @@ function VerdictSummary({ wv, sizeBands, priceBands }: { wv: WindowVerdict; size
   );
 }
 
-interface GridProps {
+export interface GridProps {
   cells: BracketCells;
   leaks: Record<string, Leak>;
   sizeBands: string[];
@@ -201,7 +203,7 @@ function verdictText(cv: CellVerdict | undefined): string {
   return cv ? `${VERDICT_LABEL[cv.v]}${cv.suspect ? " ⚠" : ""}` : "—";
 }
 
-function Grid({ cells, leaks, metric, sizeBands, priceBands, overall, wv, ov }: GridProps & { metric: Metric }) {
+export function Grid({ cells, leaks, metric, sizeBands, priceBands, overall, wv, ov, compact = false }: GridProps & { metric: Metric; compact?: boolean }) {
   const [hover, setHover] = useState<string | null>(null);
   const all = total(cells)[ORDERS] || 1;
   const values = Object.entries(cells).map(([k, c]) => metricValue(metric, c, leaks[k]));
@@ -220,7 +222,7 @@ function Grid({ cells, leaks, metric, sizeBands, priceBands, overall, wv, ov }: 
     const bg = isTotal ? undefined : byVerdict ? (overall ? verdictShareFill(vo) : verdictFill(cv?.v)) : fill(metric, v, scale);
     const main = byVerdict ? (overall ? (vs ? `skip ${pct(vs.skip, 0)}` : "—") : verdictText(cv)) : primary(metric, d, leak);
     const sub = byVerdict && overall && vs ? `copy ${pct(vs.copy, 0)} · ${count(vs.judged)} wallets`
-      : `${pctTxt(d.orders / all)} · ${d.betWinRate !== null ? `win ${pct(d.betWinRate, 0)}` : d.winRate === null ? "open" : "win —"}`;
+      : `${pctTxt(d.orders / all)} · ${d.betWinRate !== null ? `win ${pct(d.betWinRate, 0)}` : d.winRate === null ? "open" : "win —"}${!compact && metric !== "ret" && d.ret !== null ? ` · ${signedPct(d.ret, 0)}` : ""}`;
     return (
       <td key={key} className={`bk-cell${isTotal ? " total" : ""}`} style={bg ? { background: bg } : undefined}
         tabIndex={0} onMouseEnter={() => setHover(key)} onMouseLeave={() => setHover(null)} onFocus={() => setHover(key)} onBlur={() => setHover(null)}>
@@ -232,9 +234,9 @@ function Grid({ cells, leaks, metric, sizeBands, priceBands, overall, wv, ov }: 
   };
 
   return (
-    <section className="card bk-grid-card" aria-label="Orders by bet size and price">
+    <section className={compact ? "bk-grid-card compact" : "card bk-grid-card"} aria-label="Orders by bet size and price">
       <div className="card-head">
-        <h2>{METRICS.find((m) => m.key === metric)?.label} by bet size and price</h2>
+        {compact ? <h4 className="tile-label">{METRICS.find((m) => m.key === metric)?.label} by bet size and price</h4> : <h2>{METRICS.find((m) => m.key === metric)?.label} by bet size and price</h2>}
         {metric === "verdict" ? <VerdictLegend overall={overall} /> : <Legend metric={metric} scale={scale} />}
       </div>
       <div className="table-wrap">
@@ -266,7 +268,7 @@ function Grid({ cells, leaks, metric, sizeBands, priceBands, overall, wv, ov }: 
           </tbody>
         </table>
       </div>
-      <p className="small">Each cell: the coloured measure, then the share of all orders and the bet win rate (orders held to resolution). Hover or focus a cell for every number. Totals are not coloured.</p>
+      <p className="small">Each cell: the coloured measure, then the share of all orders, the bet win rate (orders held to resolution){compact ? "" : " and the return (PnL ÷ money bet)"}. Hover or focus a cell for every number. Totals are not coloured.</p>
     </section>
   );
 }
@@ -278,9 +280,9 @@ function Tip({ d, share, leak, cv, vo }: { d: Derived; share: number; leak?: Lea
         {cv && <><dt>Copy verdict</dt><dd>{verdictText(cv)} <span className="small">({VERDICT_HELP[cv.v]}{cv.z !== null ? `; z ${cv.z.toFixed(1)}` : ""})</span></dd></>}
         {vo && <><dt>Wallets by verdict</dt><dd className="mono">copy {count(vo.copy)} · reduce {count(vo.reduce)} · skip {count(vo.skip)} · few {count(vo.few)}</dd></>}
         <dt>Orders</dt><dd className="mono">{count(d.orders)} ({pct(share)})</dd>
-        <dt>Money in</dt><dd className="mono">{compactUsd(d.usd)}</dd>
+        <dt>Money bet</dt><dd className="mono">{compactUsd(d.usd)}</dd>
         <dt>Realized PnL</dt><dd className={`mono ${tone(d.pnl)}`}>{d.settled ? signedUsd(d.pnl) : "—"}</dd>
-        <dt>Return</dt><dd className="mono">{signedPct(d.ret)}</dd>
+        <dt>Return (PnL ÷ money bet)</dt><dd className={`mono ${tone(d.ret)}`}>{signedPct(d.ret)}</dd>
         <dt>Trades won / lost</dt><dd className="mono">{count(d.won)} / {count(d.lost)} ({pct(d.winRate, 0)})</dd>
         <dt>Average price</dt><dd className="mono">{cents(d.avgPrice)}</dd>
         <dt>Held to resolution</dt><dd className="mono">{count(d.held)} at {cents(d.betAvgPrice)}</dd>
@@ -309,8 +311,8 @@ function VerdictLegend({ overall }: { overall: boolean }) {
 }
 
 function Legend({ metric, scale, label }: { metric: Metric; scale: number; label?: string }) {
-  const div = metric === "pnl" || metric === "edge";
-  const fmt = (v: number) => (metric === "pnl" ? signedUsd(v) : metric === "edge" ? signedCents(v) : metric === "leaking" ? pct(v, 0) : metric === "usd" ? compactUsd(v) : count(Math.round(v)));
+  const div = metric === "pnl" || metric === "edge" || metric === "ret";
+  const fmt = (v: number) => (metric === "pnl" ? signedUsd(v) : metric === "ret" ? signedPct(v, 0) : metric === "edge" ? signedCents(v) : metric === "leaking" ? pct(v, 0) : metric === "usd" ? compactUsd(v) : count(Math.round(v)));
   const stops = div ? [-scale, -scale / 4, 0, scale / 4, scale] : [0, scale / 4, scale];
   return (
     <div className="bk-legend" aria-label={label ?? "Colour scale"}>
@@ -336,7 +338,7 @@ function Table({ cells, leaks, sizeBands, priceBands, overall, wv, ov }: GridPro
         <table>
           <thead>
             <tr>
-              <th>Bet size</th><th>Price</th><th className="num">Orders</th><th className="num">Share</th><th className="num">Money in</th>
+              <th>Bet size</th><th>Price</th><th className="num">Orders</th><th className="num">Share</th><th className="num">Money bet</th>
               <th className="num">Realized PnL</th><th className="num">Return</th><th className="num">Trade win rate</th><th className="num">Avg price</th>
               <th className="num">Held</th><th className="num">Bet win rate</th>
               <th className="num">Edge</th><th className="num">Open</th>{overall && <th className="num">Wallets losing</th>}
@@ -350,7 +352,7 @@ function Table({ cells, leaks, sizeBands, priceBands, overall, wv, ov }: GridPro
                 <td className="num mono">{count(d.orders)}</td><td className="num mono">{pct(d.orders / all)}</td>
                 <td className="num mono">{compactUsd(d.usd)}</td>
                 <td className={`num mono ${tone(d.pnl)}`}>{d.settled ? signedUsd(d.pnl) : "—"}</td>
-                <td className="num mono">{signedPct(d.ret)}</td><td className="num mono">{pct(d.winRate)}</td>
+                <td className={`num mono ${tone(d.ret)}`}>{signedPct(d.ret)}</td><td className="num mono">{pct(d.winRate)}</td>
                 <td className="num mono">{cents(d.avgPrice)}</td>
                 <td className="num mono">{count(d.held)}</td><td className="num mono">{pct(d.betWinRate)}</td><td className={`num mono ${tone(d.edge)}`}>{signedCents(d.edge)}</td>
                 <td className="num mono">{count(d.open)}</td>

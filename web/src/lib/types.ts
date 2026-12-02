@@ -622,6 +622,12 @@ export interface BandVerdictRow {
   n_suspect: number;
   best: string | null;
   worst: string | null;
+  /** From the candidate lists: copy | observe | null; copy size now (0.5 = half, back from a short pause). */
+  list?: string | null;
+  size?: number | null;
+  gap_days?: number | null;
+  pause_days?: number | null;
+  note?: string | null;
 }
 
 export interface BandVerdictsPage extends BracketBands {
@@ -631,4 +637,48 @@ export interface BandVerdictsPage extends BracketBands {
   built_at: number | null;
   total: { wallets: number; pnl: number; kept_pnl: number; with_skip: number; with_copy: number; with_suspect: number };
   rows: BandVerdictRow[];
+}
+
+// Copy lists (candidates.db): the evidence rule tested walk-forward on 1 Dec 2026.
+export type CandidateList = "copy" | "half" | "observe";
+export type CheckId = "profit" | "evidence" | "recent" | "price95" | "pause";
+export interface CandidateCheck { id: CheckId; label: string; rule: string; value: number | string | null; passed: boolean }
+export interface Candidate {
+  wallet: string;
+  status: "copy" | "observe";
+  list: CandidateList;
+  size: number;
+  pause_days: number | null;
+  returned_at: number | null;
+  note: string | null;
+  held: number;
+  edge: number | null;
+  z: number | null;
+  money_z: number | null;
+  mean_ret: number | null;
+  pnl: number;
+  pnl_30: number;
+  roi: number | null;
+  finished: number;
+  age_days: number | null;
+  active_30: number | null;
+  last_buy_gap_days: number | null;
+  last_buy: number | null;
+  share_95: number | null;
+  buy_money: number | null;
+  score: number;
+  strength: number;
+  checks: CandidateCheck[];
+  missing: CheckId[];
+  m0112?: { status: M0112Status; chance: number | null; exp_ret: number | null } | null;
+}
+export interface CandidatesPage {
+  list: CandidateList;
+  sort: string;
+  total: number;
+  counts: Record<CandidateList, number>;
+  built_at: number;
+  rows: Candidate[];
+  missing: Partial<Record<CheckId, number>>;
+  excluded: { scanned: number; loss: number; few: number; weak: number; empty: number } | null;
 }

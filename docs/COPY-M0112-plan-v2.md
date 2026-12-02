@@ -210,9 +210,14 @@ no more than $1,000 open, ratio chosen on days 120-60 ago, scored on the last 60
     is not an exit, and copying an idle wallet costs nothing; a wallet leaves the lists when its evidence weakens;
   - wallets 7-30 days old passing the rule made the most (+$297 a pick, 77% profitable, positive on 11 of 11 dates);
     under 7 days there are too few yet to tell;
-  - today's lists (wallets active in the last 90 days): 1,103 to copy (8 under 7 days old, 43 aged 7-30 days, 47 aged
-    30-60 days; 613 bought in the last 7 days, 133 paused 7-30 days, 350 paused 30+ days), 13,172 to observe (z >= 3,
-    promoted as soon as the evidence is strong). The Copy bands page and the band verdicts use this list.
+  - **after a pause** (509 picks of wallets back from 7+ days without a buy): back after 7-30 days, a trimmed +$11 to +$16
+    a pick and 57-59% profitable, against +$86 and 67% for wallets that kept trading; back after 30+ days, under half
+    profitable. Rule (decision of 1 Dec): a paused wallet stays listed; back from 7-30 days it is copied at half size for
+    14 days; back from 30+ days it moves to observe until its trades since coming back meet the copy rule on their own
+    (`size_on_return` in copycheck/walkforward.py gives the size at the moment it trades again);
+  - today's lists (wallets active in the last 90 days): 970 to copy (75 of them at half size after a short pause, 375
+    currently paused 7+ days), 13,328 to observe (132 of them back from a 30+ day pause and not yet proven again). The
+    Copy bands page and the band verdicts use the copy list.
 
 The output is copy $ and copy % for 7, 14, 30 and 60 days, worst drawdown, longest losing run, and the share of the wallet's
 own profit the copy captured. **This is the number the lists are built on.**
@@ -299,3 +304,11 @@ The questions as first asked:
    $1 up to $1, and reset the three accounts. Needs a restart of the live process, not the tracker.
 9. **Still to test:** skipping losing size tiers frees money, so the remaining bets could be copied at a lower ratio. This
    needs the full replay with open-money limits (stage 4).
+
+## Copy wallets page: one rule, one ranking (1 Dec 2026)
+
+- The Copy wallets page now shows the copy rule's lists (candidates.db): **Copy**, **Copy at half size** (back from a 7–30 day pause), **Observe**, **Not on a list**. Each wallet shows the five checks (profit, proven edge, not losing over 30 days, under 50% of money at 95¢+, no long pause) with pass/fail and values.
+- Why not M0112 statuses: of 970 evidence-rule copy wallets only 31 were M0112 "Copy"; 305 were M0112 "Excluded" or "Too big" and 586 not scored. In the walk-forward, copy picks that M0112 excludes were still profitable 65–68% of the time (trimmed +$90 to +$181 a pick), so its exclusions don't single out losers. Picks it also rates "Copy" did best (80–86% profitable), but its score reads recent PnL, so part of that is hindsight. It is shown as a second opinion.
+- Rank score inside each list = mean percentile of 30-day PnL and days active of the last 30. Walk-forward, 6,226 copy picks on 11 dates, by fifth (trimmed $ per pick / share profitable): +9/61%, +40/56%, +68/61%, +105/68%, +204/75%; top 25 per date +$447, 79%. Single keys were weaker or not monotonic (held z, edge, ROI).
+- Bet size × price: "Money in" renamed **Money bet** (dollars spent on buy orders); new **Return** metric = realized PnL ÷ money bet on settled orders.
+- After the full rebuild (1 Dec 2026, 19:13): copy 882, half size 73, observe 13,398; not on a list 549,371 (382,534 lost money, 122,057 no real edge, 44,780 under 10 finished bets) of 563,724 scanned. Walk-forward re-run, 6,168 copy picks: rank-score fifths +9/62%, +41/55%, +67/61%, +98/68%, +207/73%; top 25 per date +$458, 78%. M0112 target picks still the best subgroup (+$388 trimmed, 81%).

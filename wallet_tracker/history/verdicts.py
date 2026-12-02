@@ -128,6 +128,11 @@ CREATE TABLE IF NOT EXISTS verdicts (
     n_suspect INTEGER NOT NULL,   -- bands with a too-good edge (see "suspect")
     best      TEXT,               -- the copy band with the most PnL, "s,p"
     worst     TEXT,               -- the skip band with the most loss, "s,p"
+    list      TEXT,               -- copy | observe | NULL (candidates.db)
+    size      REAL,               -- copy size now: 1 full, 0.5 half (back from a 7-30 day pause, for 14 days)
+    gap_days  REAL,               -- days since its last buy
+    pause_days REAL,              -- the pause its latest return ended (7+ days), if any
+    note      TEXT,               -- why the pause rule changed its list or size
     PRIMARY KEY (wallet, win)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS verdicts_list ON verdicts (win, shortlist, kept_pnl);
@@ -170,6 +175,10 @@ def run(data_dir, procs: int = 12, report: float = 60.0) -> dict:
     short = shortlist(data_dir)
     s = sqlite3.connect(f"file:{data_dir / 'strategy.db'}?mode=ro", uri=True)
     types = dict(s.execute("SELECT wallet, type FROM strategy"))
+    cand: dict = {}
+    if (data_dir / "candidates.db").exists():
+        c = sqlite3.connect(f"file:{data_dir / 'candidates.db'}?mode=ro", uri=True)
+        cand = {r[0]: r[1:] for r in c.execute("SELECT wallet, status, size, last_buy_gap_days, pause_days, note FROM candidates")}
     tmp = data_dir / "verdicts.db.tmp"
     tmp.unlink(missing_ok=True)
     out = sqlite3.connect(tmp)
@@ -185,7 +194,8 @@ def run(data_dir, procs: int = 12, report: float = 60.0) -> dict:
             for w, r in res.items():
                 j = r["j"]
                 batch.append((wallet, w, int(wallet in short), types.get(wallet), r["orders"], j["usd"], j["pnl"], j["kept_pnl"],
-                              round(j["kept_pnl"] - j["pnl"], 2), j["skip_usd"], j[COPY], j[REDUCE], j[SKIP], j[FEW], j["suspect"], r["best"], r["worst"]))
+                              round(j["kept_pnl"] - j["pnl"], 2), j["skip_usd"], j[COPY], j[REDUCE], j[SKIP], j[FEW], j["suspect"], r["best"], r["worst"],
+                              *cand.get(wallet, (None, None, None, None, None))))
                 for k, (v, pnl) in r["cells"].items():
                     a = agg[(w, k)]
                     a[idx[v]] += 1
@@ -195,14 +205,14 @@ def run(data_dir, procs: int = 12, report: float = 60.0) -> dict:
                         a[5] += pnl
             done += 1
             if len(batch) >= 5000:
-                out.executemany("INSERT INTO verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", batch)
+                out.executemany("INSERT INTO verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", batch)
                 out.commit()
                 batch = []
             if time.time() - last >= report:
                 last = time.time()
                 print(f"verdicts | {done:,} of {total:,}, {done / (time.time() - t0) * 60:,.0f}/min", flush=True)
     if batch:
-        out.executemany("INSERT INTO verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", batch)
+        out.executemany("INSERT INTO verdicts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", batch)
     out.executemany("INSERT INTO overall VALUES (?,?,?,?,?,?,?,?)", [(w, k, *a[:4], round(a[4], 2), round(a[5], 2)) for (w, k), a in agg.items()])
     out.execute("INSERT OR REPLACE INTO meta VALUES ('built_at', ?)", (str(int(time.time())),))
     out.execute("INSERT OR REPLACE INTO meta VALUES ('shortlist', ?)", (json.dumps(sorted(short)),))

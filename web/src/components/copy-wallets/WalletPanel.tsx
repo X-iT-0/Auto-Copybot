@@ -12,7 +12,7 @@ export function StatusBadge({ row, page }: { row: { status: M0112Status; exclude
   return <span className={`badge ${s.cls}`} title={statusTitle(row.status, page) + why}>{s.text}{why}</span>;
 }
 
-function RuleRow({ x }: { x: M0112Rule }) {
+export function RuleRow({ x }: { x: M0112Rule }) {
   const info = x.hard === false;
   const na = x.passed === null;
   return (

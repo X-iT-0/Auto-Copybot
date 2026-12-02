@@ -336,7 +336,7 @@ def _one(args: tuple) -> tuple:
         return wallet, hist_at, None, f"{type(e).__name__}: {e}"[:300]
 
 
-def run(data_dir, procs: int = 6, limit: int | None = None, report: float = 60.0) -> dict:
+def run(data_dir, procs: int = 6, limit: int | None = None, report: float = 60.0, full: bool = False) -> dict:
     """Build the timeline of every loaded wallet whose history is new or changed since its last build."""
     import sqlite3
     from multiprocessing import Pool
@@ -346,7 +346,8 @@ def run(data_dir, procs: int = 6, limit: int | None = None, report: float = 60.0
     out = sqlite3.connect(data_dir / "timeline.db", timeout=60)
     out.execute("PRAGMA journal_mode=WAL")
     out.executescript(SCHEMA)
-    built = dict(out.execute("SELECT wallet, hist_at FROM timeline"))
+    # full=True: every wallet again (e.g. after new market resolutions); else only new or changed histories
+    built = {} if full else dict(out.execute("SELECT wallet, hist_at FROM timeline"))
     h = sqlite3.connect(f"file:{data_dir / 'history_full.db'}?mode=ro", uri=True, check_same_thread=False)  # read by the pool's feeder thread
     todo = [(w, at) for w, at in h.execute("SELECT wallet, fetched_at FROM hist WHERE error IS NULL AND skipped IS NULL AND rows > 0") if built.get(w) != at]
     if limit:

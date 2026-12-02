@@ -5,10 +5,12 @@ import { Link, useSearchParams } from "react-router-dom";
 import { Pager, Tile, WalletLink } from "../components/ui";
 import { useBandVerdicts } from "../lib/api";
 import { compactUsd, count, pct, signedUsd, tone } from "../lib/format";
+import type { BandVerdictRow } from "../lib/types";
 
 const PER_PAGE = 50;
 const PERIODS: [string, string][] = [["all", "All time"], ["90d", "90 days"], ["30d", "30 days"]];
 const COLUMNS: { key: string; label: string; title: string }[] = [
+  { key: "gap", label: "Activity", title: "Days since its last buy, and the pause rule: half size for 14 days after a 7-30 day pause; observed after a 30+ day pause until it proves itself again" },
   { key: "orders", label: "Buy orders", title: "Buy orders placed in the period" },
   { key: "usd", label: "Money in", title: "Money put into those orders" },
   { key: "pnl", label: "Realized PnL", title: "Realized PnL of all its bands" },
@@ -110,6 +112,7 @@ export default function Bands() {
                     <tr key={r.wallet}>
                       <td><WalletLink wallet={r.wallet} /></td>
                       <td className="small">{r.type ?? "—"}{r.n_suspect > 0 && <span className="bk-flag" title="A band with an edge too good to be forecasting alone: check its timing"> ⚠</span>}</td>
+                      <td className="small" title={r.note ?? undefined}>{activity(r)}</td>
                       <td className="num mono">{count(r.orders)}</td>
                       <td className="num mono">{compactUsd(r.usd)}</td>
                       <td className={`num mono ${tone(r.pnl)}`}>{signedUsd(r.pnl)}</td>
@@ -123,7 +126,7 @@ export default function Bands() {
                       <td><Link className="btn btn-secondary btn-sm" to={`/brackets?wallet=${r.wallet}&metric=verdict${win === "30d" ? "" : `&period=${win}`}`}>Grid</Link></td>
                     </tr>
                   ))}
-                  {!data.rows.length && <tr><td colSpan={13} className="muted">No wallets match.</td></tr>}
+                  {!data.rows.length && <tr><td colSpan={14} className="muted">No wallets match.</td></tr>}
                 </tbody>
               </table>
             </div>
@@ -141,4 +144,13 @@ export default function Bands() {
       )}
     </main>
   );
+}
+
+/** "active", "paused 12 d", "½ size · back from 9 d", "observed · back from 40 d": what the pause rule does to it now. */
+function activity(r: BandVerdictRow): string {
+  if (r.gap_days === undefined) return "—"; // verdicts.db built before the pause rule
+  if (r.size === 0.5) return `½ size · back from ${Math.round(r.pause_days ?? 0)} d`;
+  if (r.list === "observe" && r.pause_days !== null && r.pause_days !== undefined && r.pause_days >= 30) return `observed · back from ${Math.round(r.pause_days)} d`;
+  if (r.gap_days === null) return "—";
+  return r.gap_days < 7 ? "active" : `paused ${Math.round(r.gap_days)} d`;
 }

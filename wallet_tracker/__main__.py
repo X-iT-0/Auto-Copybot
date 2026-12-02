@@ -251,7 +251,7 @@ def cmd_timeline(args: argparse.Namespace) -> int:
     """Stage 1 of plan v2: each loaded wallet's timeline, indicators, trends and current phase -> timeline.db."""
     from .history.timeline import run
 
-    run(args.db.parent, procs=args.procs, limit=args.limit)
+    run(args.db.parent, procs=args.procs, limit=args.limit, full=args.full)
     return 0
 
 
@@ -267,7 +267,7 @@ def cmd_brackets(args: argparse.Namespace) -> int:
     """Per-wallet statistics by bet size and price band for 1, 3, 7, 14, 30, 60, 90 days and all time -> brackets.db."""
     from .history.brackets import run
 
-    run(args.db.parent, procs=args.procs, limit=args.limit)
+    run(args.db.parent, procs=args.procs, limit=args.limit, full=args.full)
     return 0
 
 
@@ -377,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
     tl.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; timeline.db is kept next to it")
     tl.add_argument("--procs", type=int, default=6)
     tl.add_argument("--limit", type=int, help="build at most this many wallets")
+    tl.add_argument("--full", action="store_true", help="recalculate every wallet, not only new or changed histories")
     tl.set_defaults(func=cmd_timeline)
     sg = sub.add_parser("strategy", help="plan v2 stage 2: strategy profile of the stage-1 candidates")
     sg.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; strategy.db is kept next to it")
@@ -391,6 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     bk.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; brackets.db is kept next to it")
     bk.add_argument("--procs", type=int, default=12)
     bk.add_argument("--limit", type=int, help="build at most this many wallets")
+    bk.add_argument("--full", action="store_true", help="recalculate every wallet, not only new or changed histories")
     bk.set_defaults(func=cmd_brackets)
     vd = sub.add_parser("verdicts", help="copy / reduce / skip per wallet and bet size x price band")
     vd.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; verdicts.db is kept next to it")
