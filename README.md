@@ -107,7 +107,17 @@ Kill switch: the button on the page, or `python -m wallet_tracker bot --kill` (`
 
 ## Run it
 
-From this folder, one command runs the tracker and the web UI together:
+One command starts everything: the tracker (`up`, :8780), the live engine with the paper bots (`live`, :8781) and the COPY-M0112 model job (4 `m0112` shards), in one terminal. Or double-click `start.cmd`.
+
+```
+python -m wallet_tracker start                # every service; open http://127.0.0.1:8781
+python -m wallet_tracker start --pipeline     # also run the plan v2 stages once: timeline -> ... -> candidates
+python -m wallet_tracker start --no-model     # without the m0112 job
+```
+
+Each line of output starts with the service's name and is also appended to `logs/<name>.log`. A service that stops on its own is started again (after 5 s, longer after repeated quick crashes). Ctrl+C stops all of them; a second Ctrl+C kills any that are slow to stop. The whole-history load (`universe --history`) is not included: it runs for days and is started separately.
+
+To run one part on its own, for example the tracker and its web UI together:
 
 ```
 python -m wallet_tracker up
@@ -166,6 +176,8 @@ cd web && npm run dev                 # UI with hot reload on :5173, using the A
 | Path | What |
 | --- | --- |
 | `wallet_tracker/__main__.py` | the command line (`python -m wallet_tracker <command>`) |
+| `wallet_tracker/launcher.py` | `start`: runs every service as a child process, restarts crashed ones, stops all on Ctrl+C |
+| `start.cmd` | double-click to run `start` |
 | `wallet_tracker/paths.py` | where `data/`, `.env` and the built UI live |
 | `wallet_tracker/polymarket/` | `client.py`: Data API, Gamma and Polygon RPC client, kept under the published rate limits |
 | `wallet_tracker/tracker/` | `engine.py` feed poller, metric workers, refresh policy · `store.py` SQLite store and work queue · `metrics.py` one wallet's dashboard metrics · `pnl.py` win rate and drawdown maths |

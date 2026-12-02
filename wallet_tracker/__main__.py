@@ -1,5 +1,6 @@
-"""Command line: python -m wallet_tracker <command>. The everyday set is `up` and `live` (see README, "Run it").
+"""Command line: python -m wallet_tracker <command>. The everyday set is `start` (see README, "Run it").
 
+    start    [--pipeline] [--no-model]             everything below in one terminal: up, live and 4 m0112 shards
     up       [--port 8780]                         tracker + web UI in one process
     live     [--port 8781]                         live engine + the three paper bots (+ web UI)
     m0112    --shard I/N [--workers 8] [--port 0]  COPY-M0112 model job beside the tracker (one process per shard)
@@ -311,9 +312,25 @@ def cmd_strategy(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_start(args: argparse.Namespace) -> int:
+    from .launcher import start
+
+    return start(args.db, shards=args.shards, workers=args.workers, up_port=args.up_port, live_port=args.live_port,
+                 pipeline=args.pipeline, no_model=args.no_model)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m wallet_tracker")
     sub = p.add_subparsers(dest="cmd", required=True)
+    st = sub.add_parser("start", help="every service in one terminal: up, live and the m0112 shards (Ctrl+C stops all)")
+    st.add_argument("--db", type=Path, default=DEFAULT_DB)
+    st.add_argument("--shards", type=int, default=4, help="m0112 processes")
+    st.add_argument("--workers", type=int, default=8, help="m0112 workers per process")
+    st.add_argument("--up-port", type=int, default=8780)
+    st.add_argument("--live-port", type=int, default=8781)
+    st.add_argument("--no-model", action="store_true", help="skip the m0112 job")
+    st.add_argument("--pipeline", action="store_true", help="also run the plan v2 analysis stages once, in order")
+    st.set_defaults(func=cmd_start)
     r = sub.add_parser("run", help="run the live tracker")
     r.add_argument("--db", type=Path, default=DEFAULT_DB)
     r.add_argument("--workers", type=int, default=32)
