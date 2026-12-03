@@ -111,27 +111,83 @@ CREATE TABLE IF NOT EXISTS overall (
     leaking  INTEGER NOT NULL,   -- of those, wallets losing money in this cell
     PRIMARY KEY (win, cell)
 );
+CREATE TABLE IF NOT EXISTS ranks (
+    win      TEXT NOT NULL,      -- period, e.g. 30d
+    scope    TEXT NOT NULL,      -- "s,p" one cell, "s,*" a bet-size row, "*,p" a price column
+    measure  TEXT NOT NULL,      -- ret / pnl / win (see rank_values)
+    n        INTEGER NOT NULL,   -- wallets ranked: RANK_MIN+ settled orders there
+    top      BLOB NOT NULL,      -- zlib float64, the best RANK_TOP values, best first (exact ranks)
+    grid     BLOB NOT NULL,      -- zlib float64, RANK_GRID+1 quantiles of all n values, ascending (rank further down)
+    PRIMARY KEY (win, scope, measure)
+);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
+RANK_MIN = 20          # settled orders a wallet needs in a band and period to be ranked there
+RANK_TOP = 1000        # ranks 1..1000 are exact; below that, read off the quantile grid
+RANK_GRID = 1000
+RANK_MEASURES = ("ret", "pnl", "win")
+
+
+def scopes(cells: dict) -> dict:
+    """Every cell, and the sums of each bet-size row and price column, keyed "s,p", "s,*" and "*,p" (cells in stored order)."""
+    out = dict(cells)
+    for k, c in cells.items():
+        s, p = k.split(",")
+        for key in (f"{s},*", f"*,{p}"):
+            t = out.get(key)
+            out[key] = list(c) if t is None else [a + b for a, b in zip(t, c)]
+    return out
+
+
+def rank_values(c) -> dict | None:
+    """Return (PnL / money in settled orders), realized PnL and win rate of a cell; None under RANK_MIN settled orders."""
+    settled = c[WON] + c[LOST]
+    if settled < RANK_MIN:
+        return None
+    return {"ret": c[PNL] / c[USD_SETTLED] if c[USD_SETTLED] > 0 else None, "pnl": c[PNL], "win": c[WON] / settled}
+
+
+def rank_of(top, grid, n: int, v: float) -> tuple[int, bool]:
+    """(rank, exact): 1 + how many ranked wallets have a higher value. Exact within the top RANK_TOP, else from the grid."""
+    above = sum(1 for x in top if x > v)
+    if above < len(top) or n <= len(top):
+        return above + 1, True
+    i = bisect.bisect_right(grid, v)
+    if i <= 0:
+        frac = 0.0
+    elif i >= len(grid):
+        frac = 1.0
+    else:  # linear between the two grid points around v
+        lo, hi = grid[i - 1], grid[i]
+        frac = ((i - 1) + ((v - lo) / (hi - lo) if hi > lo else 1.0)) / (len(grid) - 1)
+    return max(len(top) + 1, round(n * (1 - frac)) + 1), False
 
 _MK: dict = {}
+_R = None  # HistoryReader: snapshot plus the rows the sync process added
 
 
-def _init(market_paths: list) -> None:
-    global _MK
+def _init(market_paths: list, hist_path=None) -> None:
+    global _MK, _R
+    from .delta import HistoryReader
     from .timeline import load_markets
 
     _MK = load_markets(market_paths)
+    _R = HistoryReader(hist_path) if hist_path else None
 
 
 def _one(args: tuple) -> tuple:
-    from .universe import decode_rows
-
-    wallet, blob, hist_at = args
+    wallet, hist_at = args
     try:
-        return wallet, hist_at, compute(decode_rows(blob), _MK), None
+        return wallet, hist_at, compute(_R.rows(wallet) or [], _MK), None
     except Exception as e:  # noqa: BLE001
         return wallet, hist_at, None, f"{type(e).__name__}: {e}"[:300]
+
+
+def brackets_row(wallet: str, hist_at: int, rep: dict) -> tuple:
+    """The brackets.db row of one wallet's report (compute())."""
+    alls = rep.get("all", {})
+    return (wallet, int(time.time()), hist_at, sum(c[N] for c in alls.values()), round(sum(c[PNL] for c in alls.values()), 2),
+            zlib.compress(json.dumps(rep, separators=(",", ":")).encode()))
 
 
 def load(db, wallet: str) -> dict | None:
@@ -157,32 +213,25 @@ def run(data_dir, procs: int = 12, limit: int | None = None, report: float = 60.
             out.execute("DELETE FROM overall")
             out.execute("INSERT OR REPLACE INTO meta VALUES ('bands', ?)", (bands,))
     # full=True: every wallet again (e.g. after new market resolutions); else only new or changed histories
+    from .delta import stamps
+
     built = {} if full else dict(out.execute("SELECT wallet, hist_at FROM brackets"))
-    h = sqlite3.connect(f"file:{data_dir / 'history_full.db'}?mode=ro", uri=True, check_same_thread=False)
-    todo = [(w, at) for w, at in h.execute("SELECT wallet, fetched_at FROM hist WHERE error IS NULL AND skipped IS NULL AND rows > 0") if built.get(w) != at]
+    todo = [(w, at) for w, at in stamps(data_dir).items() if built.get(w) != at]  # versions: snapshot or the sync's new rows
     if limit:
         todo = todo[:limit]
-
-    def jobs():
-        for w, at in todo:
-            r = h.execute("SELECT data FROM hist WHERE wallet=?", (w,)).fetchone()
-            if r:
-                yield w, r[0], at
 
     stats = {"built": 0, "errors": 0, "todo": len(todo)}
     t0 = last = time.time()
     print(f"brackets | {len(todo):,} wallets to build, {procs} processes", flush=True)
     paths = [data_dir / "m0112.db", data_dir / "tracker.db", data_dir / "resolutions.db"]
     batch = []
-    with Pool(procs, initializer=_init, initargs=(paths,)) as pool:
-        for w, at, rep, err in pool.imap_unordered(_one, jobs(), chunksize=8):
+    with Pool(procs, initializer=_init, initargs=(paths, data_dir / "history_full.db")) as pool:
+        for w, at, rep, err in pool.imap_unordered(_one, todo, chunksize=8):
             if err:
                 stats["errors"] += 1
                 print(f"brackets | {w}: {err}", flush=True)
                 continue
-            alls = rep.get("all", {})
-            batch.append((w, int(time.time()), at, sum(c[N] for c in alls.values()), round(sum(c[PNL] for c in alls.values()), 2),
-                          zlib.compress(json.dumps(rep, separators=(",", ":")).encode())))
+            batch.append(brackets_row(w, at, rep))
             stats["built"] += 1
             if len(batch) >= 500:
                 with out:
@@ -200,15 +249,29 @@ def run(data_dir, procs: int = 12, limit: int | None = None, report: float = 60.
 
 
 def overall(db) -> None:
-    """Sum every wallet's cells, and count per cell how many wallets lose money there (the bands that usually leak)."""
+    """Sum every wallet's cells, and count per cell how many wallets lose money there (the bands that usually leak); and
+    rank the wallets in every band (cell, bet-size row, price column) and period by return, PnL and win rate."""
+    from array import array
+
     tot: dict = defaultdict(lambda: [0] * WIDTH)
     wal: dict = defaultdict(lambda: [0, 0])
-    for (blob,) in db.execute("SELECT data FROM brackets"):
+    vals: dict = defaultdict(lambda: array("d"))
+    t0 = time.time()
+    for i, (blob,) in enumerate(db.execute("SELECT data FROM brackets")):
+        if i and i % 500_000 == 0:
+            print(f"brackets | overall and ranks: {i:,} wallets read, {time.time() - t0:,.0f} s", flush=True)
         for win, cells in json.loads(zlib.decompress(blob)).items():
-            for k, c in cells.items():
+            for k, c in scopes(cells).items():
+                rv = rank_values(c)
+                if rv:
+                    for m in RANK_MEASURES:
+                        if rv[m] is not None:
+                            vals[(win, k, m)].append(rv[m])
+                if "*" in k:
+                    continue
                 t = tot[(win, k)]
-                for i in range(WIDTH):
-                    t[i] += c[i]
+                for j in range(WIDTH):
+                    t[j] += c[j]
                 if c[WON] + c[LOST] > 0:
                     wal[(win, k)][0] += 1
                     wal[(win, k)][1] += c[PNL] < 0
@@ -216,3 +279,13 @@ def overall(db) -> None:
         db.execute("DELETE FROM overall")
         db.executemany("INSERT INTO overall VALUES (?,?,?,?,?)",
                        [(w, k, json.dumps([round(x, 2) for x in t]), wal[(w, k)][0], wal[(w, k)][1]) for (w, k), t in tot.items()])
+    rows = []
+    for (w, k, m), a in vals.items():
+        v = sorted(a)
+        n = len(v)
+        grid = [v[min(n - 1, round(j * (n - 1) / RANK_GRID))] for j in range(RANK_GRID + 1)]
+        rows.append((w, k, m, n, zlib.compress(array("d", v[::-1][:RANK_TOP]).tobytes()), zlib.compress(array("d", grid).tobytes())))
+    with db:
+        db.execute("DELETE FROM ranks")
+        db.executemany("INSERT INTO ranks VALUES (?,?,?,?,?,?)", rows)
+    print(f"brackets | overall and ranks done: {len(rows):,} rankings, {time.time() - t0:,.0f} s", flush=True)

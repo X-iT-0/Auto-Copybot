@@ -3,8 +3,8 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import type {
   Candidate,
   CandidatesPage,
-  AccountResponse, AccountSettings, AuthState, BandVerdictsPage, BotName, BracketsOverall, BracketsWallet, BotSettings, BotSnapshot, BotsSummary, CopyPage, CopyReport, CopySettings, CopySettingsResponse,
-  M0112ModelResponse, M0112Page, M0112Wallet, RecommendedPage, Status, User, WalletPage,
+  AccountResponse, AccountSettings, AuthState, BandVerdictsPage, BotName, BracketsOverall, BracketsWallet, BotSettings, BotSnapshot, BotsSummary, CopyPage, CopyReport, CopySettings, CopySettingsResponse, CopyWeights, ClosedPeriod, LivePositions, WalletSummary,
+  Health, M0112ModelResponse, M0112Page, M0112Wallet, RecommendedPage, Status, User, WalletPage,
 } from "./types";
 
 export class ApiError extends Error {
@@ -42,6 +42,7 @@ const json = (method: string, body?: unknown): RequestInit => ({ method, headers
 
 export const api = {
   status: () => request<Status>("/api/status"),
+  health: () => request<Health>("/api/health"),
   wallets: (query: string) => request<WalletPage>(`/api/wallets?${query}`),
   copy: (query: string) => request<CopyPage>(`/api/copy?${query}`),
   copyReport: (wallet: string) => request<CopyReport>(`/api/copy/${wallet}`),
@@ -57,6 +58,10 @@ export const api = {
   bandVerdicts: (q: BandVerdictsQuery) => request<BandVerdictsPage>(`/api/band-verdicts?${new URLSearchParams(Object.entries(q).map(([k, v]) => [k, String(v)]))}`),
   candidates: (q: string) => request<CandidatesPage>(`/api/candidates?${q}`),
   candidate: (w: string) => request<Candidate>(`/api/candidates/${w}`),
+  copyWeights: () => request<CopyWeights>("/api/copy-weights"),
+  walletSummary: (w: string) => request<WalletSummary>(`/api/wallet/${w}/summary`),
+  walletPositions: (w: string) => request<LivePositions>(`/api/wallet/${w}/positions`),
+  walletClosed: (w: string, period: ClosedPeriod) => request<LivePositions>(`/api/wallet/${w}/closed?period=${period}`),
   copySettings: () => request<CopySettingsResponse>("/api/copy-settings"),
   saveCopySettings: (s: CopySettings) => request<{ settings: CopySettings }>("/api/copy-settings", json("PUT", s)),
   // sign-in
@@ -73,6 +78,7 @@ export const api = {
 };
 
 export const useStatus = () => useQuery({ queryKey: ["status"], queryFn: api.status, refetchInterval: 10_000 });
+export const useHealth = () => useQuery({ queryKey: ["health"], queryFn: api.health, refetchInterval: 30_000 });
 
 /** One page of filtered wallets. Keeps the previous page on screen while the next loads, so the table doesn't flash. */
 export const useWallets = (query: string) =>
@@ -125,8 +131,17 @@ export const useBandVerdicts = (q: BandVerdictsQuery) =>
   useQuery({ queryKey: ["band-verdicts", q], queryFn: () => api.bandVerdicts(q), retry: false, placeholderData: keepPreviousData });
 export const useCandidates = (q: string) =>
   useQuery({ queryKey: ["candidates", q], queryFn: () => api.candidates(q), retry: false, placeholderData: keepPreviousData });
+/** The weighted copy score's weights; refitted rarely, so cached for 10 minutes. */
+export const useCopyWeights = () => useQuery({ queryKey: ["copy-weights"], queryFn: api.copyWeights, retry: false, staleTime: 600_000 });
 export const useCandidate = (w: string | null) =>
   useQuery({ queryKey: ["candidate", w], queryFn: () => api.candidate(w!), enabled: !!w, retry: false });
+/** The wallet tab, live from Polymarket (the server caches each answer for a minute). */
+export const useWalletSummary = (w: string | null) =>
+  useQuery({ queryKey: ["wallet-summary", w], queryFn: () => api.walletSummary(w!), enabled: !!w, retry: false, staleTime: 60_000 });
+export const useWalletPositions = (w: string | null) =>
+  useQuery({ queryKey: ["wallet-positions", w], queryFn: () => api.walletPositions(w!), enabled: !!w, retry: false, staleTime: 60_000 });
+export const useWalletClosed = (w: string | null, period: ClosedPeriod) =>
+  useQuery({ queryKey: ["wallet-closed", w, period], queryFn: () => api.walletClosed(w!, period), enabled: !!w, retry: false, staleTime: 60_000 });
 export const useBracketsOverall = (enabled: boolean) =>
   useQuery({ queryKey: ["brackets-overall"], queryFn: api.bracketsOverall, enabled, retry: false, staleTime: 300_000 });
 

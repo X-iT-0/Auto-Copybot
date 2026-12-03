@@ -1,13 +1,14 @@
 """`python -m wallet_tracker start`: every long-running service in one terminal.
 
-Starts the tracker + web UI (`up`, :8780), the live engine + paper bots (`live`, :8781) and the COPY-M0112 model job
+Starts the tracker + web UI (`up`, :8780), the live engine + paper bots (`live`, :8781), the history sync (`sync`,
+which adds every wallet's new activity to history_delta.db), the recalculation of changed wallets (`refresh`) and the COPY-M0112 model job
 (`m0112`, one process per shard) as child processes. Each child's output is shown with its name in front and also
 appended to logs/<name>.log. A service that stops on its own is started again (waiting longer after each quick crash).
 Ctrl+C stops them all: the console passes it to every child, which shuts down as it would on its own; any still
 running after 20 s is killed.
 
 With --pipeline it also runs the plan v2 analysis stages once, one after another, beside the services
-(timeline -> strategy -> resolutions -> brackets -> verdicts -> stage4 -> walkforward -> candidates). The whole-history
+(timeline -> strategy -> resolutions -> brackets -> verdicts -> stage4 -> walkforward -> weights -> candidates). The whole-history
 load (`universe --history`) is not part of it: it runs for days and is started on its own.
 """
 
@@ -24,7 +25,7 @@ from pathlib import Path
 from .paths import ROOT
 
 LOG_DIR = ROOT / "logs"
-PIPELINE = ["timeline", "strategy", "resolutions", "brackets", "verdicts", "stage4", "walkforward", "candidates"]
+PIPELINE = ["timeline", "strategy", "resolutions", "brackets", "verdicts", "stage4", "walkforward", "weights", "candidates"]
 _print_lock = threading.Lock()
 
 
@@ -73,7 +74,9 @@ def _port_busy(host: str, port: int) -> bool:
 
 
 def services(shards: int, workers: int, up_port: int, live_port: int) -> list[Child]:
-    out = [Child("up", ["up", "--port", str(up_port)]), Child("live", ["live", "--port", str(live_port)])]
+    out = [Child("up", ["up", "--port", str(up_port)]), Child("live", ["live", "--port", str(live_port)]),
+           Child("sync", ["sync", "--threads", "8", "--rate", "150"]),  # keeps every wallet's history up to date
+           Child("refresh", ["refresh"])]  # recalculates the wallets whose history changed
     # the live process serves the UI on live_port, so no shard serves one (--port 0)
     out += [Child(f"m0112-{i}", ["m0112", "--shard", f"{i}/{shards}", "--workers", str(workers), "--port", "0"])
             for i in range(shards)]

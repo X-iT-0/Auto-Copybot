@@ -33,18 +33,39 @@ Forgot the password: `python -m wallet_tracker account --reset` deletes the acco
 
 ## Copy wallets (the home page)
 
-The **Copy wallets** page joins the copy-target checks and COPY-M0112: every scored wallet is in one of three lists (plan v2, stage 6),
-with the reason on each row.
+Every wallet that traded in the last 90 days gets a **copy score** (rule of 2 Dec 2026): points for its class in 14 measures, added up.
 
-| List | Statuses | Shown with it |
-|---|---|---|
-| Copy list | target: passes every hard rule, fits your bankroll, enough data, meets the copy rule | |
-| Observation | watch, thin, no model yet | what it is missing (e.g. "chance of profit 48%: needs 60%") |
-| Excluded | fails a hard rule, or too big for your bankroll | the rules it fails |
+| List | Rule |
+|---|---|
+| **Copy** | score 50+, not losing over the last 30 days, under 15% of its buy money at 95¢+ |
+| **Observe** | score 25+ (or 50+ but fails one of the two hard rules) |
+| not on a list | no profit (all time or 30 days), fewer than 10 finished bets, no edge (z under 1.5), or a score under 25 |
 
-The copy rule is a chance of profit of 60%+, or the top 1/5/10/20% of scored wallets. Click a wallet for its hard rules, ratio, track
-record, the model's reasons and the 33 copy checks below. The copy settings (ratio, minimum order, slippage, bankroll) are in the
-sidebar and on the Account page.
+The measures (`wallet_tracker/copycheck/profile.py`), each known on any past date from what had happened before it:
+- **profit by timeframe**: which of 3, 7, 14, 30 days and all time made money; a wallet under 30 days old gets the same five,
+  scaled to its age (12 days old: 2, 4, 7, 10, 12). Classes: all five, only the 3 days lost, recent profit but low all time, 3-14
+  days profit but 30 days low, mixed;
+- **PnL / Vol by timeframe** (realized PnL ÷ the money its finished positions cost): 10%+ or 5%+ over the first 3, 4 or all 5;
+  and over its **last 25 positions**, for wallets that trade on few days;
+- **active days**, **win rate**, **max drawdown** (in typical bets), **hedge share**, **early exits** that don't pay a copy
+  (sold under 3¢ above the buy price), **losing streaks** (longest run, and 5+ in a row once or more), all over 90 days;
+- **evidence** (z of bets held to resolution, or money z of all finished positions), **finished positions**, **age**,
+  **buy money at 95¢+**, and the **pause** it just came back from (3-7, 7-14, 14-30, 30+ days).
+
+The points are fitted, not chosen (`copycheck/weights.py`): every wallet picked in the walk-forward test (`copycheck/walkforward.py`,
+11 past dates, plus buys ending a pause of 3+ days) was copied with $1,000 for the next 14 days, and a ridge regression of that copy
+PnL on the classes gives each class its points: how many dollars more such a copy made than the measure's worst class, every other
+measure held equal. Each date is checked with points fitted on the other dates only:
+
+| Picked on past dates | Copy PnL per $1,000, 14 days | Profitable | Dates positive |
+|---|---|---|---|
+| Score 50+, both hard rules (the Copy list) | +$241 (1,404 picks) | 70% | 11 of 11 |
+| Rule of 1 Dec 2026 (five pass/fail checks) | +$131 (7,769 picks) | 64% | 11 of 11 |
+| Every wallet tested | +$13 (184,135 picks) | 55% | 11 of 11 |
+
+Refit after a new walk-forward: `python -m wallet_tracker walkforward`, then `weights` (prints every class's points and the check,
+saves `data/copy_weights.json`), then `candidates`. The page shows the same table and every measure's points under "How the score is
+weighted"; each wallet's drawer shows its score, the two hard rules, its five timeframes and its points per measure.
 
 ### Copy targets (the 33 copy checks)
 
@@ -68,7 +89,7 @@ A **target** fails no check; checks without enough data show n/a and do not coun
 
 ## COPY-M0112 (model, stage 1)
 
-Design and decisions: `docs/COPY-M0112.md`. Code: `wallet_tracker/model/m0112.py` (exclusions, ratio, features, label, training) and `wallet_tracker/model/job.py` (the job). It runs as its own processes beside the tracker, which it never stops: it reads `data/tracker.db` and keeps its own `data/m0112.db`.
+Design and decisions: `docs/WALLET-TRACKER-DOCS.md` (Part 1). Code: `wallet_tracker/model/m0112.py` (exclusions, ratio, features, label, training) and `wallet_tracker/model/job.py` (the job). It runs as its own processes beside the tracker, which it never stops: it reads `data/tracker.db` and keeps its own `data/m0112.db`.
 
 ```
 python -m wallet_tracker m0112 --shard 0/4 --workers 8              # trains, scores, serves the UI on :8781
@@ -111,7 +132,7 @@ One command starts everything: the tracker (`up`, :8780), the live engine with t
 
 ```
 python -m wallet_tracker start                # every service; open http://127.0.0.1:8781
-python -m wallet_tracker start --pipeline     # also run the plan v2 stages once: timeline -> ... -> candidates
+python -m wallet_tracker start --pipeline     # also run the plan v2 stages once: timeline -> ... -> weights -> candidates
 python -m wallet_tracker start --no-model     # without the m0112 job
 ```
 

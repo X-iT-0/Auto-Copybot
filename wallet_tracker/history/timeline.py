@@ -32,7 +32,7 @@ EPS = 1e-6
 
 def positions(rows: list[dict], markets: dict) -> tuple[list[dict], dict]:
     """Positions from activity rows (oldest first). `markets` maps condition_id -> (closed_ts, payout per outcome list).
-    Returns the positions and the wallet's other income by day (rewards, yield, rebates)."""
+    Returns the positions and the wallet's other income by day (rewards, yield, rebates; never referral rewards)."""
     pos: dict[tuple, dict] = {}
     redeem: dict[str, list] = defaultdict(list)
     other: dict[int, float] = defaultdict(float)
@@ -70,6 +70,8 @@ def positions(rows: list[dict], markets: dict) -> tuple[list[dict], dict]:
         elif t == "REDEEM" and cid:
             redeem[cid].append(r)
         elif t in ("REWARD", "YIELD", "MAKER_REBATE", "TAKER_REBATE"):
+            # REFERRAL_REWARD is left out of every figure on purpose (user's rule, 2 Dec 2026): it is money from bringing
+            # in other users, not from trading, and a copier can't earn it.
             other[ts // DAY] += r["usdc"]
 
     held: dict[str, set] = defaultdict(set)
@@ -319,21 +321,44 @@ def load_markets(paths: list) -> dict:
 
 
 _MK: dict = {}
+_R = None  # HistoryReader: snapshot plus the rows the sync process added
 
 
-def _init(market_paths: list) -> None:
-    global _MK
+def _init(market_paths: list, hist_path=None) -> None:
+    global _MK, _R
+    from .delta import HistoryReader
+
     _MK = load_markets(market_paths)
+    _R = HistoryReader(hist_path) if hist_path else None
 
 
 def _one(args: tuple) -> tuple:
-    from .universe import decode_rows
-
-    wallet, blob, hist_at, created = args
+    wallet, hist_at, created = args
     try:
-        return wallet, hist_at, build(wallet, decode_rows(blob), _MK, created_ts=created), None
+        return wallet, hist_at, build(wallet, _R.rows(wallet) or [], _MK, created_ts=created), None
     except Exception as e:  # noqa: BLE001  (one wallet must not stop the batch)
         return wallet, hist_at, None, f"{type(e).__name__}: {e}"[:300]
+
+
+def timeline_row(wallet: str, hist_at: int, rep: dict) -> tuple:
+    """The timeline.db row of one wallet's report (build())."""
+    ph, wn = rep["phase"], rep["windows"]
+    return (wallet, rep["built_at"], hist_at, ph["weeks"], ph["pnl"], wn["30d"]["pnl"], wn["all"]["pnl"], rep["activity"]["active_days_30"],
+            rep["settled_share"], json.dumps(rep, separators=(",", ":")))
+
+
+def created_times(data_dir) -> dict:
+    """wallet -> its Polymarket account creation time, where the tracker knows it."""
+    import sqlite3
+
+    try:
+        tr = sqlite3.connect(f"file:{data_dir / 'tracker.db'}?mode=ro", uri=True)
+        try:
+            return {w: c for w, c in tr.execute("SELECT wallet, created_ts FROM wallets WHERE created_ts IS NOT NULL")}
+        finally:
+            tr.close()
+    except sqlite3.Error:
+        return {}
 
 
 def run(data_dir, procs: int = 6, limit: int | None = None, report: float = 60.0, full: bool = False) -> dict:
@@ -347,39 +372,26 @@ def run(data_dir, procs: int = 6, limit: int | None = None, report: float = 60.0
     out.execute("PRAGMA journal_mode=WAL")
     out.executescript(SCHEMA)
     # full=True: every wallet again (e.g. after new market resolutions); else only new or changed histories
+    from .delta import stamps
+
     built = {} if full else dict(out.execute("SELECT wallet, hist_at FROM timeline"))
-    h = sqlite3.connect(f"file:{data_dir / 'history_full.db'}?mode=ro", uri=True, check_same_thread=False)  # read by the pool's feeder thread
-    todo = [(w, at) for w, at in h.execute("SELECT wallet, fetched_at FROM hist WHERE error IS NULL AND skipped IS NULL AND rows > 0") if built.get(w) != at]
+    todo = [(w, at) for w, at in stamps(data_dir).items() if built.get(w) != at]  # versions: snapshot or the sync's new rows
     if limit:
         todo = todo[:limit]
-    created: dict = {}
-    try:
-        tr = sqlite3.connect(f"file:{data_dir / 'tracker.db'}?mode=ro", uri=True)
-        created = {w: c for w, c in tr.execute("SELECT wallet, created_ts FROM wallets WHERE created_ts IS NOT NULL")}
-        tr.close()
-    except sqlite3.Error:
-        pass
-
-    def jobs():
-        for w, at in todo:
-            r = h.execute("SELECT data FROM hist WHERE wallet=?", (w,)).fetchone()
-            if r:
-                yield w, r[0], at, created.get(w)
+    created = created_times(data_dir)
+    jobs = [(w, at, created.get(w)) for w, at in todo]
 
     stats = {"built": 0, "errors": 0, "todo": len(todo)}
     t0 = last = time.time()
     print(f"timeline | {len(todo):,} wallets to build, {procs} processes", flush=True)
-    with Pool(procs, initializer=_init, initargs=([data_dir / "m0112.db", data_dir / "tracker.db", data_dir / "resolutions.db"],)) as pool:
-        for w, at, rep, err in pool.imap_unordered(_one, jobs(), chunksize=4):
+    with Pool(procs, initializer=_init, initargs=([data_dir / "m0112.db", data_dir / "tracker.db", data_dir / "resolutions.db"], data_dir / "history_full.db")) as pool:
+        for w, at, rep, err in pool.imap_unordered(_one, jobs, chunksize=4):
             if err:
                 stats["errors"] += 1
                 print(f"timeline | {w}: {err}", flush=True)
                 continue
-            ph, wn = rep["phase"], rep["windows"]
             with out:
-                out.execute("INSERT OR REPLACE INTO timeline VALUES (?,?,?,?,?,?,?,?,?,?)",
-                            (w, rep["built_at"], at, ph["weeks"], ph["pnl"], wn["30d"]["pnl"], wn["all"]["pnl"], rep["activity"]["active_days_30"],
-                             rep["settled_share"], json.dumps(rep, separators=(",", ":"))))
+                out.execute("INSERT OR REPLACE INTO timeline VALUES (?,?,?,?,?,?,?,?,?,?)", timeline_row(w, at, rep))
             stats["built"] += 1
             if time.time() - last >= report:
                 last = time.time()

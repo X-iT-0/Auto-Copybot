@@ -22,9 +22,14 @@ def test_copy_buy_sell_and_resolution_with_slippage():
     us = units([t(10, "a", 0, "BUY", 400, 1000), t(20, "a", 0, "SELL", 300, 500)], 0, 100, merge=True)
     c = Copy(mk, 10, "order").run(us, 100)
     # copy $40 at 41c = 97.56 shares; sells half at 59c = 28.78; the other 48.78 shares pay $1 -> PnL = 28.78 + 48.78 - 40
-    (_, close, cost, pnl), = c.done
+    (_, close, cost, pnl, sold), = c.done
     assert close == 50 and cost == pytest.approx(40) and pnl == pytest.approx(40 / 0.41 / 2 * 0.59 + 40 / 0.41 / 2 - 40)
-    assert c.cash == pytest.approx(1000 + pnl)
+    assert sold and c.cash == pytest.approx(1000 + pnl)
+    # stress: the sale loses 1c + 30% of 0.6 * 0.4 = 8.2c; hold: the sale is not followed, every share pays $1
+    (_, _, _, pnl_s, _), = Copy(mk, 10, "order", exit="stress").run(us, 100).done
+    assert pnl_s == pytest.approx(40 / 0.41 / 2 * (0.6 - 0.082) + 40 / 0.41 / 2 - 40)
+    (_, _, _, pnl_h, sold_h), = Copy(mk, 10, "order", exit="hold").run(us, 100).done
+    assert pnl_h == pytest.approx(40 / 0.41 - 40) and not sold_h
 
 
 def test_floor_rounding_and_the_money_limit():

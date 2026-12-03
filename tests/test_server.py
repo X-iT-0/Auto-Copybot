@@ -131,28 +131,39 @@ def test_candidates_endpoints(api, tmp_path):
     from wallet_tracker.copycheck.walkforward import CANDIDATES_SCHEMA
 
     assert api.get("/api/candidates").status_code == 503  # not built yet
+    assert api.get("/api/copy-weights").status_code == 503
+    (tmp_path / "copy_weights.json").write_text(json.dumps({"fitted_at": 1, "picks": 10, "base": -5.0, "weights": {
+        "pattern": {"label": "Profit by timeframe", "points": {"none": 0, "mixed": 5, "fading": 2, "recovering": 0, "dip": 10, "all": 20},
+                    "n": {"none": 0, "mixed": 3, "fading": 1, "recovering": 1, "dip": 2, "all": 3}}}}))
     C = "0x" + "c" * 40
     con = sqlite3.connect(tmp_path / "candidates.db")
     con.executescript(CANDIDATES_SCHEMA)
     ev = lambda pnl30, active, z, s95: (40, 0.1, z, 2.0, 0.1, 5000, pnl30, 0.2, 50, 100, active, 1.0, s95, 9000)  # noqa: E731
+    prof = json.dumps({"pnl_w": [1, 2, 3, 4, 5]})
     with con:
-        con.executemany("INSERT INTO candidates VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
-            (A, "copy", 1.0, None, None, None, *ev(900, 25, 7.0, 0.1)),
-            (B, "copy", 1.0, None, None, None, *ev(100, 5, 6.0, 0.1)),
-            (C, "copy", 0.5, 12.0, 0, "back after a 12-day pause: half size until 2026-12-10", *ev(300, 10, 5.5, 0.1)),
-            ("0x" + "d" * 40, "observe", 1.0, None, None, None, *ev(-40, 10, 4.0, 0.7)),
+        con.executemany("INSERT INTO candidates VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            (A, "copy", 61.0, json.dumps({"pattern": "all"}), prof, *ev(900, 25, 7.0, 0.1), 2_000_000, 1_990_000, 0.05),  # judged again by refresh
+            (B, "copy", 55.0, json.dumps({"pattern": "dip"}), prof, *ev(100, 5, 6.0, 0.1), None, None, 0.9),  # mostly combo markets
+            (C, "observe", 52.0, json.dumps({"pattern": "all"}), prof, *ev(-40, 10, 4.0, 0.3), None, None, None),
         ])
         con.execute("INSERT INTO meta VALUES ('built_at', '1000000')")
-        con.execute("INSERT INTO meta VALUES ('excluded', ?)", (json.dumps({"scanned": 10, "loss": 3, "few": 2, "weak": 1, "empty": 0}),))
+        con.execute("INSERT INTO meta VALUES ('excluded', ?)", (json.dumps({"scanned": 10, "loss": 3, "few": 2, "weak": 1, "low": 1, "empty": 0}),))
     con.close()
     r = api.get("/api/candidates").json()
-    assert r["counts"] == {"copy": 2, "half": 1, "observe": 1} and r["excluded"]["loss"] == 3
-    assert [x["wallet"] for x in r["rows"]] == [A, B]  # by rank score: higher 30-day PnL and more active days first
-    assert r["rows"][0]["score"] > r["rows"][1]["score"] and r["rows"][0]["missing"] == [] and len(r["rows"][0]["checks"]) == 5
-    h = api.get("/api/candidates?show=half").json()["rows"][0]
-    assert h["list"] == "half" and "half size" in h["note"]
+    assert r["counts"] == {"copy": 2, "observe": 1} and r["excluded"]["low"] == 1
+    assert [x["wallet"] for x in r["rows"]] == [A, B]  # by score
+    a = r["rows"][0]
+    # the last buy counts from when the wallet was judged: refresh's time for A, the nightly build's for B
+    assert a["calc_at"] == 2_000_000 and a["last_buy"] == 2_000_000 - 86400 and r["rows"][1]["last_buy"] == 1_000_000 - 86400
+    # no history files in this test: the time the history is complete to is unknown
+    assert a["as_of"] is None
+    assert a["combo_share"] == 0.05 and [x["wallet"] for x in api.get("/api/candidates?sort=combo").json()["rows"]] == [B, A]
+    assert a["missing"] == [] and [g["id"] for g in a["gates"]] == ["recent", "price95"]
+    assert a["measures"][0]["class"] == "all" and a["measures"][0]["points"] == 20 and a["profile"]["pnl_w"][4] == 5
     o = api.get("/api/candidates?show=observe").json()
-    assert o["rows"][0]["missing"] == ["evidence", "recent", "price95"] and o["missing"] == {"evidence": 1, "recent": 1, "price95": 1}
+    assert o["rows"][0]["missing"] == ["recent", "price95"] and o["missing"] == {"recent": 1, "price95": 1, "score": 0}
     assert api.get(f"/api/candidates/{A.upper()}").json()["list"] == "copy"
     assert api.get("/api/candidates/0x" + "e" * 40).status_code == 404
-    assert api.get("/api/candidates?show=nope").status_code == 400
+    assert api.get("/api/candidates?show=half").status_code == 400  # the half-size list is gone (pause is a weighted measure)
+    w = api.get("/api/copy-weights").json()
+    assert w["copy_min"] == 50 and w["measures"][0]["classes"][0] == {"class": "mixed", "points": 5, "picks": 3}

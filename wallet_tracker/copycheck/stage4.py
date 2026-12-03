@@ -89,8 +89,12 @@ class Copy:
     """One copy run: a wallet's actions replayed at a ratio, a rounding and band sizes, with $1,000 of its own."""
 
     def __init__(self, markets: dict, ratio: float, rounding: str, sizes: dict | None = None, verdicts: dict | None = None,
-                 limit: bool = True, slip: float = SLIP, floor: float = MIN_ORDER):
+                 limit: bool = True, slip: float = SLIP, floor: float = MIN_ORDER, exit: str = "follow"):
+        """exit: how the copy follows the target's sales and merges. "follow" = at its price - slip; "stress" = at its price
+        - slip - 30% of p(1-p) (a late seller on a moving market: 8.5c lower at 50c, 3.5c at 9c); "hold" = never sells,
+        every position is kept to resolution."""
         self.mk, self.ratio, self.rounding = markets, ratio, rounding
+        self.exit = exit
         self.sizes, self.verdicts = sizes or {}, verdicts or {}
         self.limit, self.slip, self.floor = limit, slip, floor
         self.cash = BANKROLL
@@ -121,7 +125,7 @@ class Copy:
         value = p["sh"] * payout if payout is not None else 0.0
         self.cash += value
         self.open_cost -= p["cost"]
-        self.done.append((p["open"], ts, p["cost"], p["proc"] + value - p["cost"]))
+        self.done.append((p["open"], ts, p["cost"], p["proc"] + value - p["cost"], p["proc"] > 0))  # last: sold any
 
     def settle_until(self, ts: int) -> None:
         while self.due and self.due[0][0] <= ts:
@@ -166,10 +170,13 @@ class Copy:
         p = self.pos.get((cid, o))
         if p is None or p["tsh"] <= EPS:
             return  # a position the copy never held (opened before the period)
+        if self.exit == "hold":
+            return
         f = min(sh_target / p["tsh"], 1.0)
         p["tsh"] -= sh_target if f < 1 else p["tsh"]
         sold = p["sh"] * f
-        got = sold * max(min(price - self.slip, 0.999), 0.001) if price > 0 else 0.0
+        cut = self.slip + (0.3 * price * (1 - price) if self.exit == "stress" else 0.0)
+        got = sold * max(min(price - cut, 0.999), 0.001) if price > 0 else 0.0
         p["sh"] -= sold
         p["proc"] += got
         self.cash += got

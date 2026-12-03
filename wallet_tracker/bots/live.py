@@ -1,4 +1,4 @@
-"""The live engine behind the paper bots (COPY-M0112 stage 2; design: docs/COPY-M0112.md, section 5).
+"""The live engine behind the paper bots (COPY-M0112 stage 2; design: docs/WALLET-TRACKER-DOCS.md, Part 1 section 5).
 
 It finds every fill of the watched wallets within seconds and hands each new one to the three paper bots (bots/paper.py),
 with the live order books they price their copies against. Nothing here places an order.

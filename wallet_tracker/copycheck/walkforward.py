@@ -27,6 +27,7 @@ import json
 import math
 import time
 
+from .profile import Profile, pause_class
 from .stage4 import BANKROLL, DAY, RATIOS, Copy, units
 
 HORIZON = 14 * DAY
@@ -34,7 +35,7 @@ STEP = 7 * DAY
 FIRST = 90 * DAY
 LAST = 14 * DAY
 MIN_HELD, MIN_Z, RECENT = 10, 1.5, 7 * DAY
-PAUSE = 7 * DAY  # a buy after this long without one is a "resume" pick
+PAUSE = 3 * DAY  # a buy after this long without one is a "resume" pick (3 days: the pause classes start at 3)
 
 
 def dates(now: int) -> list[int]:
@@ -116,6 +117,12 @@ class Evidence:
                 "share_95": round(m95 / money, 4) if money > 0 else None, "buy_money": round(money, 2)}
 
 
+def buys_of(rows: list[dict]) -> list[tuple]:
+    """The wallet's buys in time order: (ts, usd, price, condition_id, outcome)."""
+    return sorted((r["ts"], r["usdc"], r["price"], r["condition_id"], r["outcome_index"])
+                  for r in rows if r["type"] == "TRADE" and r["side"] == "BUY" and r["size"] > 0)
+
+
 def evidence(pos: list[dict], markets: dict, buys: list[tuple], first_ts: int, T: int) -> dict:
     return Evidence(pos, markets, buys, first_ts).at(T)
 
@@ -125,17 +132,17 @@ def kept(e: dict, recent: bool = True) -> bool:
     recent=True also a buy in the 7 days before (dated picks; a resume pick is a buy after a pause by definition)."""
     held_ok = e["held"] >= MIN_HELD and e["z"] is not None and e["z"] >= MIN_Z
     money_ok = e["finished"] >= MIN_HELD and e["money_z"] is not None and e["money_z"] >= MIN_Z
-    if not ((held_ok or money_ok) and e["pnl"] > 0):
+    if not ((held_ok or money_ok) and (e["pnl"] > 0 or e["pnl_30"] > 0)):  # recent profit counts too (the "recovering" class)
         return False
     return not recent or (e["last_buy_gap_days"] is not None and e["last_buy_gap_days"] * DAY <= RECENT)
 
 
-def resumes(buys: list[tuple], now: int) -> list[int]:
-    """Times the wallet bought again after a pause of PAUSE or more, inside the test window (90 to 14 days ago)."""
+def resumes(buys: list[tuple], now: int) -> list[tuple[int, int]]:
+    """(time, previous buy) of each buy after a pause of PAUSE or more, inside the test window (90 to 14 days ago)."""
     out, prev = [], None
     for ts, _, _ in buys:
         if prev is not None and ts - prev >= PAUSE and now - FIRST <= ts <= now - LAST:
-            out.append(ts)
+            out.append((ts, prev))
         prev = ts
     return out
 
@@ -190,12 +197,22 @@ def score(rows: list[dict], markets: dict, T: int, now: int, us_all: list[tuple]
         c.step(u)
     c.settle_until(now)
     r = c.result(now)
+    alt = {}
+    for mode in ("stress", "hold"):  # the same copy, but sales cost more, or are never followed
+        a = RollingCopy(markets, peak, exit=mode)
+        for u in us:
+            a.step(u)
+        a.settle_until(now)
+        alt[mode] = (round(sum(x[3] for x in a.done), 2), round(a.open_cost, 2))
     own = Copy(markets, 1.0, "order", limit=False, slip=0.0, floor=0.0)
     for u in us:
         own.step(u)
     own.settle_until(now)
     done = own.done
-    return {"copy_pnl": round(sum(x[3] for x in c.done), 2), "copy_open": r["open_cost"], "copy_money": r["money_in"],
+    return {"copy_pnl": round(sum(x[3] for x in c.done), 2),
+            "copy_pnl_sold": round(sum(x[3] for x in c.done if x[4]), 2), "copy_n_sold": sum(1 for x in c.done if x[4]),
+            "copy_pnl_stress": alt["stress"][0], "copy_pnl_hold": alt["hold"][0], "copy_open_hold": alt["hold"][1],
+            "copy_open": r["open_cost"], "copy_money": r["money_in"],
             "copy_peak": r["peak_open"], "copy_skip": r["skip_share"], "copy_dd": r["max_dd"], "copy_positions": r["positions"],
             "ratio_first": c.ratios[0] if c.ratios else None, "ratio_max": max(c.ratios) if c.ratios else None,
             "own_pnl": round(sum(x[3] for x in done), 2), "own_money": round(sum(x[2] for x in done) + own.open_cost, 2),
@@ -209,11 +226,14 @@ def wallet(rows: list[dict], markets: dict, now: int) -> list[dict]:
     if not rows:
         return []
     pos, _ = positions(rows, markets)
-    buys = sorted((r["ts"], r["usdc"], r["price"]) for r in rows if r["type"] == "TRADE" and r["side"] == "BUY" and r["size"] > 0)
+    buys5 = buys_of(rows)
+    buys = [b[:3] for b in buys5]
     ev = Evidence(pos, markets, buys, rows[0]["ts"])
-    keep = [(T, "date", e) for T in dates(now) if rows[0]["ts"] < T for e in (ev.at(T),) if kept(e)]
-    # paused wallets: judged just before the buy that ends a pause of 7+ days, copied from that buy
-    keep += [(R, "resume", e) for R in resumes(buys, now) for e in (ev.at(R),) if kept(e, recent=False)]
+    pr = Profile(pos, markets, buys5, rows[0]["ts"])
+    keep = [(T, "date", {**e, "prof": pr.at(T)}) for T in dates(now) if rows[0]["ts"] < T for e in (ev.at(T),) if kept(e)]
+    # paused wallets: judged just before the buy that ends a pause of 3+ days, copied from that buy
+    keep += [(R, "resume", {**e, "prof": {**pr.at(R), "pause_class": pause_class((R - prev) / DAY), "pause_days": round((R - prev) / DAY, 1)}})
+             for R, prev in resumes(buys, now) for e in (ev.at(R),) if kept(e, recent=False)]
     if not keep:
         return []
     keep.sort(key=lambda x: x[0])
@@ -228,28 +248,34 @@ CREATE TABLE IF NOT EXISTS picks (
     kind TEXT NOT NULL,           -- date: picked on a decision date; resume: picked at the buy that ended a pause of 7+ days
     held INTEGER, edge REAL, z REAL, money_z REAL, mean_ret REAL, pnl REAL, pnl_30 REAL, roi REAL, finished INTEGER, age_days REAL,
     active_30 INTEGER, last_buy_gap_days REAL, share_95 REAL, buy_money REAL,
-    copy_pnl REAL, copy_open REAL, copy_money REAL, copy_peak REAL, copy_skip REAL, copy_dd REAL, copy_positions INTEGER,
+    copy_pnl REAL, copy_pnl_sold REAL, copy_n_sold INTEGER, copy_pnl_stress REAL, copy_pnl_hold REAL, copy_open_hold REAL, copy_open REAL, copy_money REAL, copy_peak REAL, copy_skip REAL, copy_dd REAL, copy_positions INTEGER,
     ratio_first REAL, ratio_max REAL, own_pnl REAL, own_money REAL, trades INTEGER,
+    prof TEXT,                    -- the copy profile on T (profile.py), JSON
     PRIMARY KEY (wallet, T)
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 COLS = ["held", "edge", "z", "money_z", "mean_ret", "pnl", "pnl_30", "roi", "finished", "age_days", "active_30", "last_buy_gap_days", "share_95", "buy_money",
-        "copy_pnl", "copy_open", "copy_money", "copy_peak", "copy_skip", "copy_dd", "copy_positions", "ratio_first", "ratio_max",
+        "copy_pnl", "copy_pnl_sold", "copy_n_sold", "copy_pnl_stress", "copy_pnl_hold", "copy_open_hold", "copy_open", "copy_money", "copy_peak", "copy_skip", "copy_dd", "copy_positions", "ratio_first", "ratio_max",
         "own_pnl", "own_money", "trades"]
 
 _MK: dict = {}
 _H = None
+_R = None  # HistoryReader: snapshot plus the rows the sync process added (the lists read today's histories)
+_MODEL: dict = {}
 
 
-def _init(market_paths: list, hist_path) -> None:
-    global _MK, _H
+def _init(market_paths: list, hist_path, model: dict | None = None) -> None:
+    global _MK, _H, _R, _MODEL
+    _MODEL = model or {}
     import sqlite3
 
+    from ..history.delta import HistoryReader
     from ..history.timeline import load_markets
 
     _MK = load_markets(market_paths)
     _H = sqlite3.connect(f"file:{hist_path}?mode=ro", uri=True)
+    _R = HistoryReader(hist_path)
 
 
 def _one(args: tuple) -> tuple:
@@ -282,7 +308,7 @@ def pool_of_wallets(data_dir, now: int) -> list[str]:
     return out
 
 
-def run(data_dir, procs: int = 12, limit: int | None = None) -> dict:
+def run(data_dir, procs: int = 12, limit: int | None = None, name: str = "walkforward.db") -> dict:
     import sqlite3
     from multiprocessing import Pool
     from pathlib import Path
@@ -292,7 +318,7 @@ def run(data_dir, procs: int = 12, limit: int | None = None) -> dict:
     todo = pool_of_wallets(data_dir, now)
     if limit:
         todo = todo[:limit]
-    tmp = data_dir / "walkforward.db.tmp"
+    tmp = data_dir / f"{name}.tmp"
     tmp.unlink(missing_ok=True)
     out = sqlite3.connect(tmp)
     out.executescript(SCHEMA)
@@ -311,26 +337,27 @@ def run(data_dir, procs: int = 12, limit: int | None = None) -> dict:
                 print(f"walkforward | {w}: {err}", flush=True)
                 continue
             for x in res:
-                batch.append((w, x["T"], x["kind"], *[x[c] for c in COLS]))
+                batch.append((w, x["T"], x["kind"], *[x[c] for c in COLS], json.dumps(x["prof"])))
             picks += len(res)
             if len(batch) >= 2000:
-                out.executemany(f"INSERT INTO picks VALUES ({','.join('?' * (3 + len(COLS)))})", batch)
+                out.executemany(f"INSERT INTO picks VALUES ({','.join('?' * (4 + len(COLS)))})", batch)
                 out.commit()
                 batch = []
             if time.time() - last >= 60:
                 last = time.time()
                 print(f"walkforward | {done:,} of {len(todo):,}, {picks:,} picks, {errors} errors, {done / (time.time() - t0) * 60:,.0f}/min", flush=True)
     if batch:
-        out.executemany(f"INSERT INTO picks VALUES ({','.join('?' * (3 + len(COLS)))})", batch)
+        out.executemany(f"INSERT INTO picks VALUES ({','.join('?' * (4 + len(COLS)))})", batch)
     out.commit()
     out.close()
-    tmp.replace(data_dir / "walkforward.db")
+    tmp.replace(data_dir / name)
     print(f"walkforward | done: {done:,} wallets, {picks:,} picks, {errors} errors, {(time.time() - t0) / 60:.1f} min", flush=True)
     return {"wallets": done, "picks": picks, "errors": errors}
 
 
-# ------------------------------------------------------------------ the live candidate rule, set from this test
+# ------------------------------------------------------------------ the copy lists, set from this test
 
+# The rule of 1 Dec 2026, kept as the baseline the weighted score is checked against (weights.check).
 # Walk-forward of 1 Dec 2026 (97,947 picks over 11 dates, $1,000 each, copied 14 days): copying paid when the evidence was
 # strong, at any age; weak evidence (z under 3) lost or broke even at every age.
 # - held rule (z >= 5 over 30+ held bets, edge >= 3c): +$169 a pick, median +$38, positive on 11 of 11 dates;
@@ -341,12 +368,18 @@ def run(data_dir, procs: int = 12, limit: int | None = None) -> dict:
 # No activity rule for the lists (decision of 1 Dec 2026): a pause is not an exit, and copying an idle wallet costs nothing,
 # since copies happen only when it trades. A wallet leaves the lists when its evidence weakens or it loses money.
 COPY_RULE = {"min_n": 30, "min_z": 5.0, "min_edge": 0.03, "max_share_95": 0.5}
+MAX_SHARE_95 = 0.15  # rule of 2 Dec 2026 (was 50%)
 SCAN_DAYS = 90  # the lists are rebuilt from wallets with any activity in the last 90 days
 OBSERVE_RULE = {"min_n": 10, "min_z": 3.0}
 
 
+def gates(e: dict, p: dict) -> bool:
+    """The two hard conditions of the rule of 2 Dec 2026: not losing over the last 30 days, under 15% of buy money at 95c+."""
+    return e["pnl_30"] >= 0 and (e["share_95"] or 0) < MAX_SHARE_95
+
+
 def status(e: dict) -> str | None:
-    """copy: strong evidence of either kind, copy now. observe: promising, not yet proven (promoted as soon as its evidence
+    """The rule of 1 Dec 2026 (baseline only). copy: strong evidence of either kind, copy now. observe: promising, not yet proven (promoted as soon as its evidence
     is strong). None: neither. Neither age nor recent activity is a condition."""
     if e["pnl"] <= 0:
         return None
@@ -360,112 +393,140 @@ def status(e: dict) -> str | None:
     return None
 
 
-def checks(e: dict, note: str | None = None) -> list[dict]:
-    """The copy rule as a checklist for one wallet: each condition with its value, the threshold and pass/fail.
-    A copy wallet passes all of them; an observed one shows what it still misses."""
-    z, mz = e.get("z"), e.get("money_z")
-    held_ok = e["held"] >= COPY_RULE["min_n"] and (z or -99) >= COPY_RULE["min_z"] and (e["edge"] or 0) >= COPY_RULE["min_edge"]
-    money_ok = e["finished"] >= COPY_RULE["min_n"] and (mz if mz is not None else -99) >= COPY_RULE["min_z"]
-    held_txt = f"{e['held']} bets held to resolution, z {z:.1f}, edge {e['edge'] * 100:+.1f}¢" if z is not None and e["edge"] is not None else f"{e['held']} bets held to resolution"
-    money_txt = f"{e['finished']} finished positions, money z {mz:.1f}" if mz is not None else f"{e['finished']} finished positions"
-    out = [
-        {"id": "profit", "label": "Profitable over its whole history", "rule": "realized PnL above $0", "value": e["pnl"], "passed": e["pnl"] > 0},
-        {"id": "evidence", "label": "Proven edge, not luck",
-         "rule": f"{COPY_RULE['min_n']}+ bets held to resolution with z ≥ {COPY_RULE['min_z']:.0f} and edge ≥ {COPY_RULE['min_edge'] * 100:.0f}¢, "
-                 f"or {COPY_RULE['min_n']}+ finished positions with money z ≥ {COPY_RULE['min_z']:.0f}",
-         "value": held_txt if held_ok else money_txt if money_ok else held_txt if (z or -99) >= (mz if mz is not None else -99) else money_txt,
-         "passed": held_ok or money_ok},
+# The weighted copy score (rule of 2 Dec 2026, weights.py): copy = passes both gates and scores COPY_MIN+; observe =
+# scores OBSERVE_MIN+ (or COPY_MIN+ but fails a gate). Out of sample on the walk-forward of 2 Dec 2026 (184,135 picks,
+# 11 dates, $1,000 copied 14 days): score 50+ with both gates +$241 a pick, 71% profitable, positive on 11 of 11 dates
+# (rule of 1 Dec: +$131, 64%); score 25+ +$109, 58%.
+COPY_MIN, OBSERVE_MIN = 50.0, 25.0
+
+
+def judge(e: dict, cls: dict, model: dict) -> tuple[str | None, float]:
+    """(copy | observe | None, score). On no list without the walk-forward's minimum evidence (10+ bets or positions,
+    z >= 1.5) and some profit, whole history or 30 days: the weights were fitted on such wallets only."""
+    from .weights import score
+
+    sc = round(score(cls, model), 1)
+    if not kept(e, recent=False):
+        return None, sc
+    if sc >= COPY_MIN and gates(e, {}):
+        return "copy", sc
+    return ("observe" if sc >= OBSERVE_MIN else None), sc
+
+
+def checks(e: dict, cls: dict, model: dict) -> dict:
+    """The rule for one wallet: the two gates (pass/fail) and every measure with its class and points."""
+    gate_rows = [
         {"id": "recent", "label": "Not losing in the last 30 days", "rule": "realized PnL over 30 days ≥ $0", "value": e["pnl_30"], "passed": e["pnl_30"] >= 0},
-        {"id": "price95", "label": "Not a 95¢+ collector", "rule": f"under {COPY_RULE['max_share_95']:.0%} of its buy money at 95¢ or more",
-         "value": e["share_95"], "passed": (e["share_95"] or 0) < COPY_RULE["max_share_95"]},
+        {"id": "price95", "label": "Not a 95¢+ collector", "rule": f"under {MAX_SHARE_95:.0%} of its buy money at 95¢ or more",
+         "value": e["share_95"], "passed": (e["share_95"] or 0) < MAX_SHARE_95},
     ]
-    long_pause = bool(note and "observed until" in note)
-    out.append({"id": "pause", "label": "Not back from a long pause", "rule": "a wallet back after 30+ days idle must prove itself again on its new trades",
-                "value": note, "passed": not long_pause})
-    return out
+    from .weights import CLASSES
 
-
-# After a pause (walk-forward of 1 Dec 2026, 509 picks of wallets back from a pause of 7+ days, against 5,959 active
-# ones): back after 7-30 days, a trimmed +$11 to +$16 a pick and 57-59% profitable, against +$86 and 67% for active
-# wallets; back after 30+ days, under half profitable. Decision of 1 Dec 2026:
-SHORT_PAUSE, LONG_PAUSE, HALF_DAYS = 7 * DAY, 30 * DAY, 14 * DAY
-
-
-def size_on_return(pause_s: float, since_return_s: float) -> float | None:
-    """The copy size of a listed wallet that trades after a pause: 1 = full; 0.5 for the first 14 days back from a
-    7-30 day pause; None = not copied (back from 30+ days: observe until its new trades prove it again)."""
-    if pause_s >= LONG_PAUSE:
-        return None
-    if pause_s >= SHORT_PAUSE and since_return_s < HALF_DAYS:
-        return 0.5
-    return 1.0
-
-
-def last_return(buys: list[tuple], now: int) -> tuple[int, float] | None:
-    """The latest buy that ended a pause of 7+ days: (its time, the pause in seconds), or None."""
-    for i in range(len(buys) - 1, 0, -1):
-        if buys[i][0] <= now and buys[i][0] - buys[i - 1][0] >= SHORT_PAUSE:
-            return buys[i][0], buys[i][0] - buys[i - 1][0]
-    return None
-
-
-def apply_pause_rule(s: str | None, pos: list[dict], markets: dict, buys: list[tuple], now: int) -> tuple[str | None, float, dict]:
-    """(status, size, pause info) after the pause rule: a copy wallet back from 30+ days stays on observe until its trades
-    since coming back meet the copy rule on their own; one back from 7-30 days is copied at half size for 14 days."""
-    ret = last_return(buys, now)
-    info = {"pause_days": None, "returned_at": None, "note": None}
-    if ret is None or s != "copy":
-        return s, 1.0, info
-    at, pause = ret
-    info.update(pause_days=round(pause / DAY, 1), returned_at=at)
-    if pause >= LONG_PAUSE:
-        since = Evidence([p for p in pos if p["open_ts"] >= at], markets, [b for b in buys if b[0] >= at], at).at(now + 1)
-        if status(since) != "copy":
-            info["note"] = f"back after a {pause / DAY:.0f}-day pause: observed until its new trades prove it"
-            return "observe", 1.0, info
-        info["note"] = f"back after a {pause / DAY:.0f}-day pause and proven again"
-        return s, 1.0, info
-    size = size_on_return(pause, now - at)
-    if size == 0.5:
-        info["note"] = f"back after a {pause / DAY:.0f}-day pause: half size until {time.strftime('%Y-%m-%d', time.gmtime(at + HALF_DAYS))}"
-    return s, size, info
+    measures = []
+    for m, (label, _, order) in CLASSES.items():
+        w = model["weights"].get(m)
+        if not w:
+            continue
+        pts = w["points"]
+        measures.append({"id": m, "label": label, "class": cls[m], "points": pts.get(cls[m], 0.0), "max": max(pts.values()),
+                         "classes": [{"class": c, "points": pts.get(c, 0.0)} for c in order if w["n"].get(c)]})
+    return {"gates": gate_rows, "measures": measures}
 
 
 CANDIDATES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS candidates (
     wallet TEXT PRIMARY KEY, status TEXT NOT NULL,   -- copy | observe
-    size REAL NOT NULL,           -- copy size now: 1 full, 0.5 half (back from a 7-30 day pause, for 14 days)
-    pause_days REAL,              -- the pause its latest return ended (7+ days), if any
-    returned_at INTEGER,          -- when that return was
-    note TEXT,                    -- why the pause rule changed its status or size
+    score REAL NOT NULL,          -- the weighted copy score (weights.py)
+    classes TEXT NOT NULL,        -- its class in every measure, JSON
+    prof TEXT NOT NULL,           -- its copy profile now (profile.py), JSON
     held INTEGER, edge REAL, z REAL, money_z REAL, mean_ret REAL, pnl REAL, pnl_30 REAL, roi REAL, finished INTEGER,
-    age_days REAL, active_30 INTEGER, last_buy_gap_days REAL, share_95 REAL, buy_money REAL
+    age_days REAL, active_30 INTEGER, last_buy_gap_days REAL, share_95 REAL, buy_money REAL,
+    calc_at INTEGER,              -- when this wallet was judged (the time its measures are "as of")
+    hist_at INTEGER,              -- the history version it was judged on (HistoryReader.version)
+    combo_share REAL              -- share of its buy dollars in combo (parlay) markets, last COMBO_DAYS (G9)
 );
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 """
 EV_COLS = ["held", "edge", "z", "money_z", "mean_ret", "pnl", "pnl_30", "roi", "finished", "age_days", "active_30", "last_buy_gap_days", "share_95", "buy_money"]
+COMBO_DAYS = 30
+
+
+def combo_share(rows: list[dict], now: int, days: int = COMBO_DAYS) -> float | None:
+    """Share of the wallet's buy dollars that went into combo (parlay) markets in the last `days`, or over all its buys
+    when it bought nothing in that time. future.news cannot copy combo markets (analysis of 0x1206…4528, 2 Dec 2026)."""
+    from ..history.delta import is_combo
+
+    buys = [r for r in rows if r["type"] == "TRADE" and r["side"] == "BUY" and r["condition_id"]]
+    recent = [r for r in buys if r["ts"] >= now - days * DAY] or buys
+    total = sum(r["usdc"] for r in recent)
+    if total <= 0:
+        return None
+    return round(sum(r["usdc"] for r in recent if is_combo(r["condition_id"])) / total, 4)
 
 
 def _now_one(args: tuple) -> tuple:
-    from ..history.timeline import positions
-    from ..history.universe import decode_rows
-
     w, now = args
     try:
-        r = _H.execute("SELECT data FROM hist WHERE wallet=?", (w,)).fetchone()
-        rows = sorted(decode_rows(r[0]), key=lambda x: x["ts"]) if r else []
-        if not rows:
-            return w, None, None
-        pos, _ = positions(rows, _MK)
-        buys = sorted((x["ts"], x["usdc"], x["price"]) for x in rows if x["type"] == "TRADE" and x["side"] == "BUY" and x["size"] > 0)
-        e = Evidence(pos, _MK, buys, rows[0]["ts"]).at(now + 1)
-        s, size, info = apply_pause_rule(status(e), pos, _MK, buys, now)
-        if s:
-            return w, (s, e, size, info), None
-        # not on a list: why, for the counts on the Copy wallets page
-        return w, ("none", "loss" if e["pnl"] <= 0 else "few" if max(e["held"], e["finished"]) < OBSERVE_RULE["min_n"] else "weak"), None
+        return w, judge_now(_R.rows(w) or [], now, _MK, _MODEL), None
     except Exception as ex:  # noqa: BLE001
         return w, None, f"{type(ex).__name__}: {ex}"[:300]
+
+
+def judge_now(rows: list[dict], now: int, markets: dict, model: dict) -> tuple | None:
+    """A wallet's list today from its whole history (oldest first): (status, evidence, score, classes, profile) on a
+    list, ("none", why) off them, None without rows."""
+    from ..history.timeline import positions
+    from .weights import classes_of
+
+    if not rows:
+        return None
+    pos, _ = positions(rows, markets)
+    buys5 = buys_of(rows)
+    e = Evidence(pos, markets, [b[:3] for b in buys5], rows[0]["ts"]).at(now + 1)
+    prof = Profile(pos, markets, buys5, rows[0]["ts"]).at(now + 1)
+    cls = classes_of(e, prof)
+    s, sc = judge(e, cls, model)
+    if s:
+        return s, {**e, "combo_share": combo_share(rows, now)}, sc, cls, prof
+    # not on a list: why, for the counts on the Copy wallets page
+    if e["pnl"] <= 0 and e["pnl_30"] <= 0:
+        why = "loss"
+    elif max(e["held"], e["finished"]) < MIN_HELD:
+        why = "few"
+    elif not kept(e, recent=False):
+        why = "weak"
+    else:
+        why = "low"
+    return "none", why
+
+
+def candidate_row(w: str, res: tuple, calc_at: int, hist_at: int | None) -> tuple:
+    """The candidates.db row of a wallet on a list (res from judge_now)."""
+    s, e, sc, cls, prof = res
+    return (w, s, sc, json.dumps(cls), json.dumps(prof), *[e[c] for c in EV_COLS], calc_at, hist_at, e.get("combo_share"))
+
+
+CAND_COLS = ["wallet", "status", "score", "classes", "prof", *EV_COLS, "calc_at", "hist_at", "combo_share"]
+# by name: a candidates.db from before a column was added has it at the end (ALTER TABLE ... ADD COLUMN)
+CAND_INSERT = f"INSERT OR REPLACE INTO candidates ({','.join(CAND_COLS)}) VALUES ({','.join('?' * len(CAND_COLS))})"
+
+
+def active_wallets(data_dir, since: int) -> dict[str, int]:
+    """wallet -> history version of every wallet with activity since `since`, in its snapshot or in the rows added since."""
+    import sqlite3
+
+    from ..history.delta import DELTA_FILE, stamps
+
+    st = stamps(data_dir)
+    h = sqlite3.connect(f"file:{data_dir / 'history_full.db'}?mode=ro", uri=True)
+    act = {w for w, last in h.execute("SELECT wallet, last_ts FROM hist WHERE rows > 0 AND error IS NULL AND skipped IS NULL") if last and last >= since}
+    h.close()
+    p = data_dir / DELTA_FILE
+    if p.exists():
+        d = sqlite3.connect(f"file:{p.as_posix()}?mode=ro", uri=True, timeout=60)
+        act |= {w for (w,) in d.execute("SELECT DISTINCT wallet FROM delta WHERE ts >= ?", (since,))}
+        d.close()
+    return {w: st[w] for w in act if w in st}
 
 
 def candidates(data_dir, procs: int = 12) -> dict:
@@ -476,21 +537,26 @@ def candidates(data_dir, procs: int = 12) -> dict:
 
     data_dir = Path(data_dir)
     now = int(time.time())
-    h = sqlite3.connect(f"file:{data_dir / 'history_full.db'}?mode=ro", uri=True)
-    todo = [w for w, last in h.execute("SELECT wallet, last_ts FROM hist WHERE rows > 0 AND error IS NULL AND skipped IS NULL")
-            if last and last >= now - SCAN_DAYS * DAY]
+    versions = active_wallets(data_dir, now - SCAN_DAYS * DAY)
+    todo = list(versions)
     tmp = data_dir / "candidates.db.tmp"
     tmp.unlink(missing_ok=True)
     out = sqlite3.connect(tmp)
     out.executescript(CANDIDATES_SCHEMA)
     out.execute("INSERT INTO meta VALUES ('built_at', ?)", (str(now),))
-    out.execute("INSERT INTO meta VALUES ('rule', ?)", (json.dumps({"copy": COPY_RULE, "observe": OBSERVE_RULE}),))
+    from .weights import load_model
+
+    model = load_model(data_dir)
+    if model is None:
+        raise SystemExit("no copy weights yet: run `python -m wallet_tracker weights` (after `walkforward`)")
+    out.execute("INSERT INTO meta VALUES ('rule', ?)", (json.dumps({"copy_min": COPY_MIN, "observe_min": OBSERVE_MIN, "max_share_95": MAX_SHARE_95,
+                                                                   "fitted_at": model["fitted_at"], "check": model.get("check")}),))
     paths = [data_dir / "m0112.db", data_dir / "tracker.db", data_dir / "resolutions.db"]
     t0 = time.time()
     print(f"candidates | {len(todo):,} wallets active in the last {SCAN_DAYS} days", flush=True)
     n = {"copy": 0, "observe": 0, "errors": 0}
-    excluded = {"scanned": len(todo), "loss": 0, "few": 0, "weak": 0, "empty": 0}
-    with Pool(procs, initializer=_init, initargs=(paths, data_dir / "history_full.db")) as pool:
+    excluded = {"scanned": len(todo), "loss": 0, "few": 0, "weak": 0, "low": 0, "empty": 0}
+    with Pool(procs, initializer=_init, initargs=(paths, data_dir / "history_full.db", model)) as pool:
         for w, res, err in pool.imap_unordered(_now_one, [(w, now) for w in todo], chunksize=16):
             if err:
                 n["errors"] += 1
@@ -500,10 +566,8 @@ def candidates(data_dir, procs: int = 12) -> dict:
             elif res[0] == "none":
                 excluded[res[1]] += 1
             else:
-                s, e, size, info = res
-                n[s] += 1
-                out.execute(f"INSERT INTO candidates VALUES (?,?,?,?,?,?,{','.join('?' * len(EV_COLS))})",
-                            (w, s, size, info["pause_days"], info["returned_at"], info["note"], *[e[c] for c in EV_COLS]))
+                n[res[0]] += 1
+                out.execute(CAND_INSERT, candidate_row(w, res, now, versions.get(w)))
     out.execute("INSERT INTO meta VALUES ('excluded', ?)", (json.dumps(excluded),))
     out.commit()
     out.close()

@@ -3,15 +3,15 @@ from wallet_tracker import launcher
 from wallet_tracker.__main__ import main
 
 
-def test_services_cover_up_live_and_every_shard():
+def test_services_cover_up_live_sync_and_every_shard():
     names = [c.name for c in launcher.services(4, 8, 8780, 8781)]
-    assert names == ["up", "live", "m0112-0", "m0112-1", "m0112-2", "m0112-3"]
-    shard = launcher.services(4, 8, 8780, 8781)[3]
+    assert names == ["up", "live", "sync", "refresh", "m0112-0", "m0112-1", "m0112-2", "m0112-3"]
+    shard = launcher.services(4, 8, 8780, 8781)[5]
     assert shard.args == ["m0112", "--shard", "1/4", "--workers", "8", "--port", "0"]  # only `live` serves the UI on 8781
 
 
-def test_no_model_starts_only_up_and_live():
-    assert [c.name for c in launcher.services(0, 8, 8780, 8781)] == ["up", "live"]
+def test_no_model_starts_only_up_live_sync_and_refresh():
+    assert [c.name for c in launcher.services(0, 8, 8780, 8781)] == ["up", "live", "sync", "refresh"]
 
 
 def test_start_refuses_when_a_port_is_taken(monkeypatch, tmp_path):

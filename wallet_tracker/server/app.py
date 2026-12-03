@@ -3,6 +3,7 @@
 Runs beside the tracker; SQLite WAL lets it read while the tracker writes.
 
     GET  /api/status       tracker status line, feed state, counts
+    GET  /api/health       Status page: daily data checks, sync / refresh / positions state
     GET  /api/wallets      wallets with metrics, filtered, sorted and paged (see `wallets` below)
     GET  /api/copy         copy-trading checks under the current settings, filtered by checks failed
     GET  /api/copy/{w}     one wallet's full check report (every check, its value and rule)
@@ -26,6 +27,7 @@ import json
 import math
 import sqlite3
 import time
+import zlib
 from contextlib import closing
 from pathlib import Path
 
@@ -39,6 +41,7 @@ from ..paths import WEB_DIST
 from ..tracker.metrics import CATEGORIES
 from ..tracker.store import Store
 from .auth import SESSION_DAYS, AuthError, AuthStore
+from .wallet_page import ADDRESS, CLOSED_PERIODS, WalletPage
 
 # filter name -> column; each takes <name>_min and <name>_max. Win rate is sent in percent.
 RANGES = {
@@ -267,6 +270,42 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
             "categories": CATEGORIES,
         }
 
+    @app.get("/api/health")
+    def health() -> dict:
+        """The Status page: the daily data checks (step 6) and how the history services are doing now."""
+        from ..history.checks import FILE as CHECKS_FILE
+        from ..history.checks import Checks
+        from ..history.positions import FILE as POS_FILE
+
+        d = db_path.parent
+        out: dict = {"now": int(time.time()), "checks": {}, "sync": None, "refresh": None, "positions": None}
+        if (d / CHECKS_FILE).exists():
+            ck = Checks(d, readonly=True)
+            try:
+                out["checks"] = ck.latest()
+            finally:
+                ck.close()
+        dp = d / "history_delta.db"
+        if dp.exists():
+            try:
+                with closing(sqlite3.connect(f"file:{dp.as_posix()}?mode=ro", uri=True, timeout=5)) as con:
+                    out["sync"] = meta(con, "status")
+            except sqlite3.Error:
+                pass
+        try:
+            out["refresh"] = json.loads((d / "refresh_state.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            pass
+        pp = d / POS_FILE
+        if pp.exists():
+            try:
+                with closing(sqlite3.connect(f"file:{pp.as_posix()}?mode=ro", uri=True, timeout=5)) as con:
+                    out["positions"] = {"marks": meta(con, "marks"), "built": meta(con, "built"),
+                                        "followups_waiting": con.execute("SELECT COUNT(*) FROM followups WHERE due > ?", (out["now"],)).fetchone()[0]}
+            except sqlite3.Error:
+                pass
+        return out
+
     @app.get("/api/wallets")
     def wallets(
         category: str = Query("", description="comma list of category slugs"),
@@ -492,7 +531,43 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
             raise HTTPException(404, "no statistics for this wallet: its history is not loaded yet, or it has no trades")
         # copy / reduce / skip per band and period, judged on the fly so every period has one
         verdicts = {w: judge_window(cells) for w, cells in d["windows"].items()}
-        return {"wallet": wallet.lower(), **brackets_bands(), **d, "verdicts": verdicts}
+        w = wallet.lower()
+        return {"wallet": w, **brackets_bands(), **d, "verdicts": verdicts, "ranks": wallet_ranks(d["windows"]), "as_of": history_as_of([w]).get(w)}
+
+    _rankings: dict = {"at": 0.0, "data": None}
+
+    def rankings() -> dict:
+        """Every band's ranking of all wallets (brackets.db ranks), read once per 10 minutes: {(win, scope, measure): (top, grid, n)}."""
+        from array import array
+
+        if _rankings["data"] is None or time.time() - _rankings["at"] > 600:
+            data: dict = {}
+            with closing(brackets_connect()) as con:
+                if con.execute("SELECT 1 FROM sqlite_master WHERE name='ranks'").fetchone():
+                    for w, k, m, n, top, grid in con.execute("SELECT win, scope, measure, n, top, grid FROM ranks"):
+                        data[(w, k, m)] = (array("d", zlib.decompress(top)), array("d", zlib.decompress(grid)), n)
+            _rankings.update(at=time.time(), data=data)
+        return _rankings["data"]
+
+    def wallet_ranks(windows: dict) -> dict:
+        """This wallet's rank among all wallets in every band (cell, bet-size row, price column) where it has 20+ settled
+        orders: {period: {scope: {measure: [rank, of, exact]}}}."""
+        from ..history.brackets import RANK_MEASURES, rank_of, rank_values, scopes
+
+        table = rankings()
+        out: dict = {}
+        for win, cells in windows.items():
+            for k, c in scopes(cells).items():
+                rv = rank_values(c)
+                if not rv:
+                    continue
+                for m in RANK_MEASURES:
+                    r = table.get((win, k, m))
+                    if r is None or rv[m] is None:
+                        continue
+                    rank, exact = rank_of(r[0], r[1], r[2], rv[m])
+                    out.setdefault(win, {}).setdefault(k, {})[m] = [rank, r[2], exact]
+        return out
 
     @app.get("/api/brackets-overall")
     def brackets_overall() -> dict:
@@ -545,17 +620,22 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
         return {"win": win, "scope": scope, "sort": sort, "total": tot, "rows": rows, "built_at": int(built[0]) if built else None, **brackets_bands()}
 
     candidates_path = db_path.parent / "candidates.db"
-    # Rank score inside each list: the mean percentile of the wallet's 30-day PnL and its days active of the last 30.
-    # Walk-forward after the full rebuild of 1 Dec 2026 (6,168 copy picks on 11 dates): bottom fifth by this score a trimmed +$9 a pick
-    # and 62% profitable, top fifth +$207 and 73%; the top 25 per date +$458 and 78%.
-    CAND_SELECT = """
-        SELECT *, ROUND(50 * (PERCENT_RANK() OVER (PARTITION BY status ORDER BY pnl_30)
-                            + PERCENT_RANK() OVER (PARTITION BY status ORDER BY COALESCE(active_30, 0))), 1) AS score,
-               MAX(COALESCE(z, -99), COALESCE(money_z, -99)) AS strength
-        FROM candidates"""
-    CAND_LISTS = {"copy": "status = 'copy' AND size >= 1", "half": "status = 'copy' AND size < 1", "observe": "status = 'observe'"}
+    # The weighted copy score (copycheck/weights.py) ranks every list; strength = the stronger kind of evidence.
+    CAND_SELECT = "SELECT *, MAX(COALESCE(z, -99), COALESCE(money_z, -99)) AS strength FROM candidates"
+    CAND_LISTS = {"copy": "status = 'copy'", "observe": "status = 'observe'"}
     CAND_SORTS = {"score": "score", "pnl": "pnl", "pnl_30": "pnl_30", "roi": "roi", "strength": "strength", "active_30": "active_30",
-                  "gap": "last_buy_gap_days", "finished": "finished", "held": "held", "edge": "edge"}
+                  "gap": "last_buy_gap_days", "finished": "finished", "held": "held", "edge": "edge", "combo": "combo_share"}
+    _weights: dict = {"mtime": None, "model": None}
+
+    def copy_model() -> dict:
+        """data/copy_weights.json, re-read when it changes."""
+        from ..copycheck.weights import load_model
+
+        path = db_path.parent / "copy_weights.json"
+        mt = path.stat().st_mtime if path.exists() else None
+        if _weights["model"] is None or mt != _weights["mtime"]:
+            _weights.update(mtime=mt, model=load_model(db_path.parent) or {"weights": {}, "base": 0.0})
+        return _weights["model"]
 
     def candidates_connect() -> sqlite3.Connection:
         if not candidates_path.exists():
@@ -572,20 +652,45 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
             q = f"SELECT wallet, status, safety, json_extract(report, '$.exp_ret') FROM scores WHERE wallet IN ({','.join('?' * len(wallets))})"
             return {w: {"status": s, "chance": p, "exp_ret": r} for w, s, p, r in con.execute(q, wallets)}
 
-    def candidate_out(d: dict, built: int) -> dict:
+    hist_path, delta_path = db_path.parent / "history_full.db", db_path.parent / "history_delta.db"
+
+    def history_as_of(wallets: list[str]) -> dict:
+        """wallet -> the time its stored history is complete to: the later of its download and its last sync pull."""
+        out: dict = {}
+        if not wallets:
+            return out
+        q = ",".join("?" * len(wallets))
+        for path, sql in ((hist_path, f"SELECT wallet, fetched_at FROM hist WHERE wallet IN ({q})"),
+                          (delta_path, f"SELECT wallet, synced_to FROM sync WHERE wallet IN ({q})")):
+            if not path.exists():
+                continue
+            try:
+                with closing(sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=5)) as con:
+                    for w, t in con.execute(sql, wallets):
+                        if t is not None:
+                            out[w] = max(out.get(w, 0), t)
+            except sqlite3.Error:
+                continue
+        return out
+
+    def candidate_out(d: dict, built: int, as_of: int | None = None) -> dict:
         from ..copycheck.walkforward import checks
 
-        d["checks"] = checks(d, d.get("note"))
-        d["missing"] = [c["id"] for c in d["checks"] if not c["passed"]]
-        d["last_buy"] = built - d["last_buy_gap_days"] * 86400 if d.get("last_buy_gap_days") is not None else None
-        d["list"] = "observe" if d["status"] == "observe" else "half" if d["size"] < 1 else "copy"
+        cls = json.loads(d.pop("classes"))
+        d["profile"] = json.loads(d.pop("prof"))
+        d.update(checks(d, cls, copy_model()))
+        d["missing"] = [g["id"] for g in d["gates"] if not g["passed"]]
+        d["calc_at"] = d.get("calc_at") or built  # rows judged by `refresh` carry their own time; the nightly build its build time
+        d["as_of"] = as_of
+        d["last_buy"] = d["calc_at"] - d["last_buy_gap_days"] * 86400 if d.get("last_buy_gap_days") is not None else None
+        d["list"] = d["status"]
         return d
 
     @app.get("/api/candidates")
     def candidates_list(show: str = "copy", sort: str = "score", desc: bool = True, q: str = "",
                         limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0)) -> dict:
-        """The copy lists: copy at full size, copy at half size (back from a 7-30 day pause), observe. With every rule
-        check per wallet, the rank score, counts per list and why the other scanned wallets are on no list."""
+        """The copy lists (copy, observe), ranked by the weighted copy score, with each wallet's gates and measures,
+        counts per list and why the other scanned wallets are on no list."""
         if show not in CAND_LISTS or sort not in CAND_SORTS:
             raise HTTPException(400, "unknown list or sort")
         with closing(candidates_connect()) as con:
@@ -600,16 +705,20 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
             col = CAND_SORTS[sort]
             rows = [dict(r) for r in con.execute(f"SELECT * FROM ({CAND_SELECT}) WHERE {where} ORDER BY {col} IS NULL, {col} {'DESC' if desc else 'ASC'}, wallet "
                                                  f"LIMIT ? OFFSET ?", [*args, limit, offset])]
-        # observed wallets: which copy condition each still misses
+        # observed wallets: which gate each fails, or a score under the copy line
         missing: dict = {}
         if show == "observe":
+            from ..copycheck.walkforward import COPY_MIN, MAX_SHARE_95
+
             with closing(candidates_connect()) as con:
-                for r in con.execute("SELECT * FROM candidates WHERE status = 'observe'"):
-                    for m in candidate_out(dict(r), built)["missing"]:
-                        missing[m] = missing.get(m, 0) + 1
+                missing = dict(zip(("recent", "price95", "score"), con.execute(
+                    "SELECT SUM(pnl_30 < 0), SUM(COALESCE(share_95, 0) >= ?), SUM(score < ?) FROM candidates WHERE status = 'observe'",
+                    (MAX_SHARE_95, COPY_MIN)).fetchone()))
         op = m0112_opinion([r["wallet"] for r in rows])
-        out = [{**candidate_out(r, built), "m0112": op.get(r["wallet"])} for r in rows]
-        return {"list": show, "sort": sort, "total": total, "counts": counts, "built_at": built, "rows": out, "missing": missing,
+        asof = history_as_of([r["wallet"] for r in rows])
+        out = [{**candidate_out(r, built, asof.get(r["wallet"])), "m0112": op.get(r["wallet"])} for r in rows]
+        return {"list": show, "sort": sort, "total": total, "counts": counts, "built_at": built, "refreshed_at": int(meta["refreshed_at"]) if meta.get("refreshed_at") else None,
+                "rows": out, "missing": missing,
                 "excluded": json.loads(meta["excluded"]) if "excluded" in meta else None, "rule": json.loads(meta.get("rule", "null"))}
 
     @app.get("/api/candidates/{wallet}")
@@ -618,8 +727,53 @@ def create_app(db_path: str | Path, live=None, auth: bool = True, auth_path: str
             built = int((con.execute("SELECT value FROM meta WHERE key = 'built_at'").fetchone() or [0])[0])
             r = con.execute(f"SELECT * FROM ({CAND_SELECT}) WHERE wallet = ?", (wallet.lower(),)).fetchone()
         if r is None:
-            raise HTTPException(404, "this wallet is on no copy list: no proven edge, or no profit")
-        return {**candidate_out(dict(r), built), "m0112": m0112_opinion([wallet.lower()]).get(wallet.lower())}
+            raise HTTPException(404, "this wallet is on no copy list: too little evidence, no profit, or a low copy score")
+        w = wallet.lower()
+        return {**candidate_out(dict(r), built, history_as_of([w]).get(w)), "m0112": m0112_opinion([w]).get(w)}
+
+    wallet_page = WalletPage()
+
+    def live_call(fn, *args):
+        """A wallet-page answer read live from Polymarket: a bad address is a 400, an API failure a 502."""
+        from ..polymarket.client import ApiError
+
+        if not ADDRESS.match(args[0]):
+            raise HTTPException(400, "not a wallet address")
+        try:
+            return fn(args[0].lower(), *args[1:])
+        except ApiError as e:
+            raise HTTPException(502, f"Polymarket did not answer: {str(e)[:200]}") from e
+
+    @app.get("/api/wallet/{wallet}/summary")
+    def wallet_summary(wallet: str) -> dict:
+        """The wallet's stats and its daily profit/loss curve, live from Polymarket."""
+        return live_call(wallet_page.summary, wallet)
+
+    @app.get("/api/wallet/{wallet}/positions")
+    def wallet_positions(wallet: str) -> dict:
+        """The positions the wallet holds now (markets not yet resolved), largest current value first."""
+        return live_call(wallet_page.open_positions, wallet)
+
+    @app.get("/api/wallet/{wallet}/closed")
+    def wallet_closed(wallet: str, period: str = "7d") -> dict:
+        """The positions the wallet closed (sold out or resolved) in the period: 1d, 7d, 30d or 1y; newest first."""
+        if period not in CLOSED_PERIODS:
+            raise HTTPException(400, f"period must be one of {', '.join(CLOSED_PERIODS)}")
+        return live_call(wallet_page.closed_positions, wallet, period)
+
+    @app.get("/api/copy-weights")
+    def copy_weights() -> dict:
+        """The weighted copy score: every measure's classes and points, the list lines and the out-of-sample check."""
+        from ..copycheck.walkforward import COPY_MIN, MAX_SHARE_95, OBSERVE_MIN
+        from ..copycheck.weights import CLASSES
+
+        m = copy_model()
+        if not m.get("weights"):
+            raise HTTPException(503, "The copy weights have not been fitted yet. Run: python -m wallet_tracker weights")
+        measures = [{"id": k, "label": w["label"], "classes": [{"class": c, "points": w["points"][c], "picks": w["n"].get(c, 0)}
+                                                                for c in CLASSES[k][2] if w["n"].get(c)]} for k, w in m["weights"].items()]
+        return {"fitted_at": m["fitted_at"], "picks": m["picks"], "base": m["base"], "copy_min": COPY_MIN, "observe_min": OBSERVE_MIN,
+                "max_share_95": MAX_SHARE_95, "measures": measures, "check": m.get("check")}
 
     def bots_or_503() -> dict:
         if live is None or not getattr(live, "bots", None):

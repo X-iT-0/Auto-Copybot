@@ -10,7 +10,7 @@ import type { BandVerdictRow } from "../lib/types";
 const PER_PAGE = 50;
 const PERIODS: [string, string][] = [["all", "All time"], ["90d", "90 days"], ["30d", "30 days"]];
 const COLUMNS: { key: string; label: string; title: string }[] = [
-  { key: "gap", label: "Activity", title: "Days since its last buy, and the pause rule: half size for 14 days after a 7-30 day pause; observed after a 30+ day pause until it proves itself again" },
+  { key: "gap", label: "Activity", title: "Days since its last buy, and the pause of 3+ days it came back from in the last 14 days (a measure of the copy score)" },
   { key: "orders", label: "Buy orders", title: "Buy orders placed in the period" },
   { key: "usd", label: "Money in", title: "Money put into those orders" },
   { key: "pnl", label: "Realized PnL", title: "Realized PnL of all its bands" },
@@ -146,11 +146,10 @@ export default function Bands() {
   );
 }
 
-/** "active", "paused 12 d", "½ size · back from 9 d", "observed · back from 40 d": what the pause rule does to it now. */
+/** "active", "paused 12 d", "back from 9 d": its activity now (the pause is weighted in the copy score). */
 function activity(r: BandVerdictRow): string {
   if (r.gap_days === undefined) return "—"; // verdicts.db built before the pause rule
-  if (r.size === 0.5) return `½ size · back from ${Math.round(r.pause_days ?? 0)} d`;
-  if (r.list === "observe" && r.pause_days !== null && r.pause_days !== undefined && r.pause_days >= 30) return `observed · back from ${Math.round(r.pause_days)} d`;
+  if (r.pause_days !== null && r.pause_days !== undefined) return `back from ${Math.round(r.pause_days)} d`;
   if (r.gap_days === null) return "—";
   return r.gap_days < 7 ? "active" : `paused ${Math.round(r.gap_days)} d`;
 }

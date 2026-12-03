@@ -131,7 +131,7 @@ CREATE TABLE IF NOT EXISTS verdicts (
     list      TEXT,               -- copy | observe | NULL (candidates.db)
     size      REAL,               -- copy size now: 1 full, 0.5 half (back from a 7-30 day pause, for 14 days)
     gap_days  REAL,               -- days since its last buy
-    pause_days REAL,              -- the pause its latest return ended (7+ days), if any
+    pause_days REAL,              -- the pause of 3+ days it came back from in the last 14 days, if any
     note      TEXT,               -- why the pause rule changed its list or size
     PRIMARY KEY (wallet, win)
 ) WITHOUT ROWID;
@@ -178,7 +178,8 @@ def run(data_dir, procs: int = 12, report: float = 60.0) -> dict:
     cand: dict = {}
     if (data_dir / "candidates.db").exists():
         c = sqlite3.connect(f"file:{data_dir / 'candidates.db'}?mode=ro", uri=True)
-        cand = {r[0]: r[1:] for r in c.execute("SELECT wallet, status, size, last_buy_gap_days, pause_days, note FROM candidates")}
+        # size is always 1 since the weighted score (2 Dec 2026): a pause is one of its measures, not a half-size rule
+        cand = {r[0]: r[1:] for r in c.execute("SELECT wallet, status, 1.0, last_buy_gap_days, json_extract(prof, '$.pause_days'), NULL FROM candidates")}
     tmp = data_dir / "verdicts.db.tmp"
     tmp.unlink(missing_ok=True)
     out = sqlite3.connect(tmp)

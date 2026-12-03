@@ -48,6 +48,35 @@ export interface Status {
   categories: Record<string, string>; // slug -> label
 }
 
+// ---- the Status page (GET /api/health; wallet_tracker/history/checks.py)
+
+export type CheckName = "rows" | "counters" | "staleness" | "stream";
+
+export interface CheckRun {
+  at: number;
+  seconds: number;
+  ok: boolean;
+  summary: string;
+  /** The check's numbers and the wallets behind them; the keys differ per check. */
+  result: Record<string, unknown>;
+  history: { at: number; ok: boolean; summary: string }[];
+}
+
+export interface Health {
+  now: number;
+  checks: Partial<Record<CheckName, CheckRun>>;
+  sync: (Record<string, unknown> & {
+    at: number;
+    queued?: number;
+    pulled_1h?: number;
+    with_errors?: number;
+    by_reason?: Record<string, number>;
+    sweep?: { pass: number; total: number; pos: number; done_at: number | null; eta_h?: number | null } | null;
+  }) | null;
+  refresh: { last_round?: number; rounds?: number; ranks_at?: number; nightly_at?: number; last?: Record<string, number> } | null;
+  positions: { followups_waiting: number; built: { at: number; open_positions: number } | null } | null;
+}
+
 // ---- copy-trading checks (wallet_tracker/copycheck/replay.py)
 
 export interface CopySettings {
@@ -582,11 +611,19 @@ export interface WindowVerdict {
   suspect: number;
 }
 
+/** A band's rank among all wallets: [rank, wallets ranked, exact]. Exact in the top 1,000, read off quantiles below. */
+export type AllRank = [number, number, boolean];
+export type RankMeasure = "ret" | "pnl" | "win";
+
 export interface BracketsWallet extends BracketBands {
   wallet: string;
   built_at: number;
+  /** The time the wallet's stored history is complete to (download or last sync pull); null if unknown. */
+  as_of?: number | null;
   windows: Record<string, BracketCells>;
   verdicts: Record<string, WindowVerdict>;
+  /** period -> scope ("s,p" a cell, "s,*" a bet-size row, "*,p" a price column) -> measure -> rank among all wallets. */
+  ranks?: Record<string, Record<string, Partial<Record<RankMeasure, AllRank>>>>;
 }
 
 /** All wallets: how many wallets get each verdict in a band, and the PnL of the copy and skip ones. */
@@ -622,7 +659,7 @@ export interface BandVerdictRow {
   n_suspect: number;
   best: string | null;
   worst: string | null;
-  /** From the candidate lists: copy | observe | null; copy size now (0.5 = half, back from a short pause). */
+  /** From the candidate lists: copy | observe | null; size is always 1 now; pause_days: the pause it came back from in the last 14 days. */
   list?: string | null;
   size?: number | null;
   gap_days?: number | null;
@@ -639,18 +676,41 @@ export interface BandVerdictsPage extends BracketBands {
   rows: BandVerdictRow[];
 }
 
-// Copy lists (candidates.db): the evidence rule tested walk-forward on 1 Dec 2026.
-export type CandidateList = "copy" | "half" | "observe";
-export type CheckId = "profit" | "evidence" | "recent" | "price95" | "pause";
-export interface CandidateCheck { id: CheckId; label: string; rule: string; value: number | string | null; passed: boolean }
+// Copy lists (candidates.db): the weighted copy score of 2 Dec 2026 (wallet_tracker/copycheck/weights.py).
+export type CandidateList = "copy" | "observe";
+export type GateId = "recent" | "price95";
+export type MeasureId = "pattern" | "vol" | "ret_last" | "active" | "win_rate" | "dd" | "hedge" | "exits" | "streak" | "evidence" | "sample" | "age" | "p95" | "pause";
+export interface CandidateGate { id: GateId; label: string; rule: string; value: number | null; passed: boolean }
+export interface CandidateMeasure { id: MeasureId; label: string; class: string; points: number; max: number; classes: { class: string; points: number }[] }
+/** The copy profile (copycheck/profile.py): five timeframes, shortest first, the last one its whole history. */
+export interface CopyProfile {
+  win_days: number[];
+  pnl_w: (number | null)[];
+  ret_w: (number | null)[];
+  active_w: number[];
+  win_rate: number | null;
+  dd_bets: number | null;
+  dd_usd: number;
+  hedge_90: number | null;
+  bad_exit_90: number | null;
+  streak2: number;
+  streak3: number;
+  streak4: number;
+  streak5: number;
+  streak_max: number;
+  fin_90: number;
+  pause_days: number | null;
+  pause_class: string;
+  ret_last10: number | null;
+  ret_last25: number | null;
+  ret_last50: number | null;
+  ret_last100: number | null;
+}
 export interface Candidate {
   wallet: string;
-  status: "copy" | "observe";
+  status: CandidateList;
   list: CandidateList;
-  size: number;
-  pause_days: number | null;
-  returned_at: number | null;
-  note: string | null;
+  score: number;
   held: number;
   edge: number | null;
   z: number | null;
@@ -664,12 +724,19 @@ export interface Candidate {
   active_30: number | null;
   last_buy_gap_days: number | null;
   last_buy: number | null;
+  /** When this wallet's measures were calculated (refresh: when its history changed; else the nightly build). */
+  calc_at?: number | null;
+  /** The time the wallet's stored history is complete to. */
+  as_of?: number | null;
   share_95: number | null;
+  /** Share of its buy money in combo (parlay) markets, last 30 days (or all its buys if none in 30 days). future.news can't copy combos. */
+  combo_share?: number | null;
   buy_money: number | null;
-  score: number;
   strength: number;
-  checks: CandidateCheck[];
-  missing: CheckId[];
+  profile: CopyProfile;
+  gates: CandidateGate[];
+  measures: CandidateMeasure[];
+  missing: GateId[];
   m0112?: { status: M0112Status; chance: number | null; exp_ret: number | null } | null;
 }
 export interface CandidatesPage {
@@ -678,7 +745,72 @@ export interface CandidatesPage {
   total: number;
   counts: Record<CandidateList, number>;
   built_at: number;
+  /** The last 15-minute recalculation of the wallets whose history changed. */
+  refreshed_at?: number | null;
   rows: Candidate[];
-  missing: Partial<Record<CheckId, number>>;
-  excluded: { scanned: number; loss: number; few: number; weak: number; empty: number } | null;
+  missing: Partial<Record<GateId | "score", number>>;
+  excluded: { scanned: number; loss: number; few: number; weak: number; low?: number; empty: number } | null;
+}
+/** Out-of-sample result of a group of walk-forward picks (copy PnL per $1,000 over 14 days). */
+export interface PickSummary { picks: number; mean?: number; trimmed?: number; median?: number; profitable?: number; dates_positive?: string }
+export interface CopyWeights {
+  fitted_at: number;
+  picks: number;
+  base: number;
+  copy_min: number;
+  observe_min: number;
+  max_share_95: number;
+  measures: { id: MeasureId; label: string; classes: { class: string; points: number; picks: number }[] }[];
+  check: Record<string, PickSummary> | null;
+}
+
+/** A wallet's page, read live from Polymarket: stats and the daily profit/loss curve. */
+export interface WalletSummary {
+  wallet: string;
+  joined: number | null;
+  trades: number | null;
+  biggest_win: number | null;
+  /** Current value of its open positions, USD. */
+  value: number | null;
+  volume: number | null;
+  /** All-time profit/loss on positions: realized + unrealized. */
+  pnl: number | null;
+  realized_pnl: number | null;
+  unrealized_pnl: number | null;
+  /** [unix time, profit/loss on positions] per day, oldest first. */
+  curve: [number, number][];
+}
+
+/** One position from Polymarket: open (current_*) or closed (realized_pnl). */
+export interface LivePosition {
+  condition_id: string;
+  title: string;
+  slug: string | null;
+  event_slug: string | null;
+  icon: string | null;
+  outcome: string;
+  avg_price: number;
+  current_price: number;
+  total_size: number;
+  current_size: number;
+  current_value: number;
+  realized_pnl: number;
+  unrealized_pnl: number;
+  total_pnl: number;
+  redeemable: boolean;
+  end_date: string | null;
+  first_entry_at: number | null;
+  last_event_at: number | null;
+}
+
+export type ClosedPeriod = "1d" | "7d" | "30d" | "1y";
+
+export interface LivePositions {
+  wallet: string;
+  rows: LivePosition[];
+  /** More than 5,000 positions: only the first 5,000 are listed. */
+  truncated: boolean;
+  fetched_at: number;
+  period?: ClosedPeriod;
+  since?: number;
 }

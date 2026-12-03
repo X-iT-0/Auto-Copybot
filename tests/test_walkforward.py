@@ -87,34 +87,28 @@ def test_resume_picks_are_buys_after_a_pause_in_the_window():
     now = 200 * DAY
     buys = [(now - 100 * DAY, 1, .5), (now - 60 * DAY, 1, .5), (now - 59 * DAY, 1, .5), (now - 30 * DAY, 1, .5), (now - 5 * DAY, 1, .5)]
     # -60d ends a 40-day pause (in the window), -59d is no pause, -30d ends a 29-day pause, -5d is too late to score 14 days
-    assert resumes(buys, now) == [now - 60 * DAY, now - 30 * DAY]
+    assert resumes(buys, now) == [(now - 60 * DAY, now - 100 * DAY), (now - 30 * DAY, now - 59 * DAY)]
 
 
-def test_pause_rule_sizes_by_pause_length():
-    from wallet_tracker.copycheck.walkforward import apply_pause_rule, last_return, size_on_return
-
-    assert size_on_return(3 * DAY, DAY) == 1.0
-    assert size_on_return(10 * DAY, 2 * DAY) == 0.5 and size_on_return(10 * DAY, 20 * DAY) == 1.0
-    assert size_on_return(40 * DAY, 2 * DAY) is None
-    now = 300 * DAY
-    buys = [(now - 100 * DAY, 1, .5), (now - 90 * DAY, 1, .5), (now - 50 * DAY, 1, .5), (now - 3 * DAY, 1, .5)]
-    assert last_return(buys, now) == (now - 3 * DAY, 47 * DAY)
-    # back from a 47-day pause with no proven trades since: observe
-    s, size, info = apply_pause_rule("copy", [], {}, buys, now)
-    assert s == "observe" and info["pause_days"] == 47
-    # back from a 12-day pause 3 days ago: half size
-    s, size, info = apply_pause_rule("copy", [], {}, buys[:2] + [(now - 15 * DAY, 1, .5), (now - 3 * DAY, 1, .5)], now)
-    assert s == "copy" and size == 0.5
-    assert apply_pause_rule("observe", [], {}, buys, now)[0] == "observe"
+MODEL = {"base": 0.0, "weights": {
+    "pattern": {"label": "Profit by timeframe", "points": {"none": 0, "mixed": 5, "fading": 5, "recovering": 10, "dip": 20, "all": 30},
+                "n": {"none": 1, "mixed": 1, "fading": 1, "recovering": 1, "dip": 1, "all": 1}},
+    "evidence": {"label": "Evidence (z)", "points": {"z under 3": 0, "z 3-5": 10, "z 5-10": 20, "z 10+": 30},
+                 "n": {"z under 3": 1, "z 3-5": 1, "z 5-10": 1, "z 10+": 1}},
+}}
 
 
-def test_checks_list_each_condition_of_the_copy_rule():
-    from wallet_tracker.copycheck.walkforward import checks
+def test_judge_copies_a_high_score_that_passes_both_gates():
+    from wallet_tracker.copycheck.walkforward import checks, judge
 
-    e = {"held": 40, "edge": 0.2, "z": 6.0, "money_z": 1.0, "finished": 45, "pnl": 900, "pnl_30": -5, "share_95": 0.6}
-    cs = {c["id"]: c for c in checks(e, "back after a 40-day pause: observed until its new trades prove it")}
-    assert list(cs) == ["profit", "evidence", "recent", "price95", "pause"]
-    assert cs["profit"]["passed"] and cs["evidence"]["passed"] and "40 bets" in cs["evidence"]["value"]
-    assert not cs["recent"]["passed"] and not cs["price95"]["passed"] and not cs["pause"]["passed"]
-    seller = checks({**e, "z": -3.0, "money_z": 6.0, "pnl_30": 5, "share_95": 0.1})
-    assert all(c["passed"] for c in seller) and "money z 6.0" in seller[1]["value"]
+    e = {"held": 40, "edge": 0.2, "z": 6.0, "money_z": 1.0, "finished": 45, "pnl": 900, "pnl_30": 5, "share_95": 0.1}
+    top = {"pattern": "all", "evidence": "z 5-10"}  # 30 + 20 = 50 points
+    assert judge(e, top, MODEL) == ("copy", 50.0)
+    assert judge({**e, "pnl_30": -5}, top, MODEL)[0] == "observe"  # gate: losing over 30 days
+    assert judge({**e, "share_95": 0.15}, top, MODEL)[0] == "observe"  # gate: 15%+ of buy money at 95c+
+    assert judge(e, {"pattern": "mixed", "evidence": "z 5-10"}, MODEL) == ("observe", 25.0)
+    assert judge(e, {"pattern": "none", "evidence": "z 3-5"}, MODEL) == (None, 10.0)
+    assert judge({**e, "held": 5, "finished": 5}, top, MODEL)[0] is None  # too little evidence for the weights
+    c = checks({**e, "pnl_30": -5}, top, MODEL)
+    assert [g["passed"] for g in c["gates"]] == [False, True]
+    assert [(m["id"], m["class"], m["points"], m["max"]) for m in c["measures"]] == [("pattern", "all", 30, 30), ("evidence", "z 5-10", 20, 30)]

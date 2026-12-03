@@ -11,6 +11,7 @@ import CopyWallets from "./pages/CopyWallets";
 import Wallets from "./pages/Wallets";
 import Brackets from "./pages/Brackets";
 import Bands from "./pages/Bands";
+import StatusPage from "./pages/Status";
 import "@fontsource-variable/inter";
 import "@fontsource/jetbrains-mono/400.css";
 import "@fontsource/jetbrains-mono/500.css";
@@ -42,6 +43,7 @@ createRoot(document.getElementById("root")!).render(
               <Route path="brackets" element={<Brackets />} />
               <Route path="bands" element={<Bands />} />
               <Route path="account" element={<Account />} />
+              <Route path="status" element={<StatusPage />} />
               <Route path="m0112" element={<Moved to="/" />} />
               <Route path="live" element={<Moved to="/bot" />} />
               <Route path="*" element={<main className="main"><p className="muted">Page not found.</p></main>} />

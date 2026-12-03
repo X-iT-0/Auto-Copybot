@@ -1,4 +1,4 @@
-"""COPY-M0112 stage 3: three copy bots in paper mode, side by side (design: docs/COPY-M0112.md, section 4). No real orders.
+"""COPY-M0112 stage 3: three copy bots in paper mode, side by side (design: docs/WALLET-TRACKER-DOCS.md, Part 1 section 4). No real orders.
 
 The three bots differ only in which wallets the model suggests to them (27 Nov 2026; live.KINDS):
   a  max return: highest expected copy return, bumpier wallets accepted

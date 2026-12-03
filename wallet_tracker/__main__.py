@@ -13,10 +13,14 @@
     timeline [--procs 6]                           plan v2 stage 1: timelines and current phase
     strategy [--procs 8]                           plan v2 stage 2: strategy profile of the stage-1 candidates
     resolutions [--procs 12]                       market resolutions from every loaded wallet's redeems
-    brackets [--procs 12]                          per-wallet stats by bet size x price, 1d..all
+    brackets [--procs 12] [--ranks-only]           per-wallet stats by bet size x price, 1d..all; every band's wallet rankings
+    refresh [--procs 8] [--every 900] [--once]    recalculate grids, timelines and copy decisions of wallets whose history changed
+    positions [--build] [--procs 12]              the open-positions index behind the resolution trigger (status, or build once)
+    checks [--show] [--only rows,stream]          the daily data checks (refresh runs them once a day)
     verdicts [--procs 12]                          copy / reduce / skip per wallet and band (after brackets)
     stage4 [--procs 12]                            copy replay of the shortlist at $1,000 per wallet -> stage4.db
     walkforward [--procs 12] [--limit N]           pick wallets on past dates by evidence, copy 14 days -> walkforward.db
+    weights                                        fit the copy score's weights on the walk-forward results -> copy_weights.json
     candidates [--procs 12]                        copy / observe list judged on evidence today, any age -> candidates.db
 """
 
@@ -25,6 +29,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 from .paths import DEFAULT_DB
@@ -266,8 +271,15 @@ def cmd_resolutions(args: argparse.Namespace) -> int:
 
 def cmd_brackets(args: argparse.Namespace) -> int:
     """Per-wallet statistics by bet size and price band for 1, 3, 7, 14, 30, 60, 90 days and all time -> brackets.db."""
-    from .history.brackets import run
+    from .history.brackets import SCHEMA, overall, run
 
+    if args.ranks_only:  # only the totals and the wallet rankings, from what is stored
+        import sqlite3
+
+        con = sqlite3.connect(args.db.parent / "brackets.db", timeout=60)
+        con.executescript(SCHEMA)
+        overall(con)
+        return 0
     run(args.db.parent, procs=args.procs, limit=args.limit, full=args.full)
     return 0
 
@@ -292,7 +304,26 @@ def cmd_walkforward(args: argparse.Namespace) -> int:
     """Walk-forward test: wallets picked every 7 days over the last 90 on what was known then, copied for 14 days -> walkforward.db."""
     from .copycheck.walkforward import run
 
-    run(args.db.parent, procs=args.procs, limit=args.limit)
+    run(args.db.parent, procs=args.procs, limit=args.limit, name=args.out)
+    return 0
+
+
+def cmd_weights(args: argparse.Namespace) -> int:
+    """Fit the weighted copy score on the walk-forward picks, check it date by date, save it -> data/copy_weights.json."""
+    from .copycheck.walkforward import gates
+    from .copycheck.weights import CLASSES, check, fit, save
+
+    m = fit(args.db.parent)
+    print(f"copy score fitted on {m['picks']:,} picks (ridge {m['alpha']:g}, results trimmed to {m['trim']}); base ${m['base']:+.0f}")
+    for key, w in m["weights"].items():
+        print(f"\n{w['label']}")
+        for c in CLASSES[key][2]:
+            print(f"  {c:<22} {w['points'][c]:>+8.1f}  ({w['n'][c]:,} picks)")
+    res = check(m, gates)
+    print("\nout of sample (each date scored with weights fitted on the other dates), copy PnL per $1,000 over 14 days:")
+    for k, v in res.items():
+        print(f"  {k:<18} {v}")
+    print(f"saved {save(m, args.db.parent, {'check': res})}")
     return 0
 
 
@@ -308,7 +339,83 @@ def cmd_strategy(args: argparse.Namespace) -> int:
     """Stage 2 of plan v2: strategy profile (hedge, martingale, all-in, specialist...) of the stage-1 candidates -> strategy.db."""
     from .history.strategy import run
 
-    run(args.db.parent, procs=args.procs, limit=args.limit)
+    run(args.db.parent, procs=args.procs, limit=args.limit, name=args.out)
+    return 0
+
+
+def cmd_sync(args: argparse.Namespace) -> int:
+    """Keep every wallet's history up to date -> history_delta.db (docs/WALLET-TRACKER-DOCS.md, Part 5, steps 2-3)."""
+    from .history.sync import Syncer, single_instance
+    from .polymarket.client import LIMITS, RateLimiter
+
+    # its own budget, kept under the tracker's: both processes call /activity
+    client = Client(RateLimiter({**LIMITS, "activity": args.rate, "_all": args.rate * 2}))
+    s = Syncer(args.db.parent, client, threads=args.threads, tracker_db=args.db)
+    if args.status:
+        print(json.dumps({**s.status(), "last_report": s.delta.get_meta("status")}, indent=1))
+        return 0
+    lock = single_instance(args.db.parent)  # noqa: F841  (held until the process ends)
+    if args.backfill_capped is not None:
+        print("sync | backfill of capped snapshots:", s.backfill_capped(limit=args.backfill_capped or None), flush=True)
+        return 0
+    try:
+        print(json.dumps(s.run(duration=args.duration, scan_every=args.scan_every, report_every=args.report, sweep=not args.no_sweep)), flush=True)
+    except KeyboardInterrupt:
+        s.stop.set()
+    return 0
+
+
+def cmd_refresh(args: argparse.Namespace) -> int:
+    """Recalculate the grids, timelines and copy decisions of the wallets whose history changed (Part 5, step 4)."""
+    from .history.refresh import Refresher
+    from .history.sync import single_instance
+
+    r = Refresher(args.db.parent, procs=args.procs)
+    if args.requeue_type:  # no lock: the running service picks the queue up in its next rounds
+        from .history.positions import Positions
+        from .history.refresh import QUEUE_PER_ROUND, wallets_with_type
+
+        ws = wallets_with_type(args.db.parent, args.requeue_type)
+        px = Positions(args.db.parent)
+        n = px.queue(ws, f"type {args.requeue_type}")
+        px.close()
+        print(f"refresh | queued {n:,} of {len(ws):,} wallets with {args.requeue_type} rows ({QUEUE_PER_ROUND:,} a round)")
+        return 0
+    if args.status:
+        print(json.dumps(r.state(), indent=1))
+        return 0
+    lock = single_instance(args.db.parent, name="refresh.lock")  # noqa: F841  (held until the process ends)
+    try:
+        r.run(every=args.every, once=args.once)
+    except KeyboardInterrupt:
+        r.stop.set()
+    return 0
+
+
+def cmd_positions(args: argparse.Namespace) -> int:
+    """The open-positions index the resolution trigger reads (Part 5, step 5): --build fills it once from every history."""
+    from .history.positions import Positions, build
+
+    if args.build:
+        build(args.db.parent, procs=args.procs, limit=args.limit)
+        return 0
+    px = Positions(args.db.parent, readonly=True)
+    print(json.dumps(px.status(), indent=1))
+    px.close()
+    return 0
+
+
+def cmd_checks(args: argparse.Namespace) -> int:
+    """The daily data checks (Part 5, step 6). refresh runs them once a day; this runs them now, or shows the latest."""
+    from .history.checks import CHECKS, Checks, run_all
+
+    if args.show:
+        ck = Checks(args.db.parent)
+        for name, r in ck.latest(history=1).items():
+            print(f"{name:10} {'ok  ' if r['ok'] else 'LOOK'} {time.strftime('%d %b %H:%M', time.localtime(r['at']))}  {r['summary']}")
+        ck.close()
+        return 0
+    run_all(args.db.parent, only=tuple(args.only.split(",")) if args.only else CHECKS)
     return 0
 
 
@@ -410,6 +517,7 @@ def main(argv: list[str] | None = None) -> int:
     bk.add_argument("--procs", type=int, default=12)
     bk.add_argument("--limit", type=int, help="build at most this many wallets")
     bk.add_argument("--full", action="store_true", help="recalculate every wallet, not only new or changed histories")
+    bk.add_argument("--ranks-only", action="store_true", help="only redo the totals and the rankings of all wallets per band")
     bk.set_defaults(func=cmd_brackets)
     vd = sub.add_parser("verdicts", help="copy / reduce / skip per wallet and bet size x price band")
     vd.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; verdicts.db is kept next to it")
@@ -423,11 +531,46 @@ def main(argv: list[str] | None = None) -> int:
     wfp.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; walkforward.db is kept next to it")
     wfp.add_argument("--procs", type=int, default=12)
     wfp.add_argument("--limit", type=int, help="test at most this many wallets")
+    wfp.add_argument("--out", default="walkforward.db", help="file name of the result, next to the database")
     wfp.set_defaults(func=cmd_walkforward)
+    wt = sub.add_parser("weights", help="fit the copy score's weights on the walk-forward results")
+    wt.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; walkforward.db and copy_weights.json are next to it")
+    wt.set_defaults(func=cmd_weights)
     cd = sub.add_parser("candidates", help="copy / observe list judged on evidence today, any age")
     cd.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; candidates.db is kept next to it")
     cd.add_argument("--procs", type=int, default=12)
     cd.set_defaults(func=cmd_candidates)
+    sy = sub.add_parser("sync", help="keep every wallet's history up to date (history_delta.db), from the tracker's trades")
+    sy.add_argument("--db", type=Path, default=DEFAULT_DB, help="the tracker's database; the history files are next to it")
+    sy.add_argument("--threads", type=int, default=4)
+    sy.add_argument("--rate", type=int, default=60, help="at most this many /activity calls per 10 s (the tracker has its own budget)")
+    sy.add_argument("--scan-every", type=float, default=30.0, help="seconds between reads of the tracker's trade times")
+    sy.add_argument("--report", type=float, default=60.0)
+    sy.add_argument("--duration", type=float, help="stop after this many seconds")
+    sy.add_argument("--status", action="store_true", help="print the sync state and exit")
+    sy.add_argument("--no-sweep", action="store_true", help="only trades, new wallets and retries: no catch-up or 14-day sweep (step 3)")
+    sy.add_argument("--backfill-capped", type=int, nargs="?", const=0, metavar="N",
+                    help="instead: load the missing old rows of the capped snapshots (N wallets, all if omitted); large, opt-in")
+    sy.set_defaults(func=cmd_sync)
+    rf = sub.add_parser("refresh", help="recalculate grids, timelines and copy decisions of wallets whose history changed (every 15 min)")
+    rf.add_argument("--db", type=Path, default=DEFAULT_DB)
+    rf.add_argument("--procs", type=int, default=8)
+    rf.add_argument("--every", type=float, default=900.0, help="seconds between rounds")
+    rf.add_argument("--once", action="store_true", help="one round (plus the hourly and nightly parts when due), then exit")
+    rf.add_argument("--status", action="store_true", help="print the last round and exit")
+    rf.add_argument("--requeue-type", help="queue every wallet with rows of this activity type for recalculation (e.g. REFERRAL_REWARD), then exit")
+    rf.set_defaults(func=cmd_refresh)
+    po = sub.add_parser("positions", help="open-positions index for the resolution trigger: status, or --build it once (~15 min)")
+    po.add_argument("--db", type=Path, default=DEFAULT_DB)
+    po.add_argument("--build", action="store_true", help="read every history and write its open markets")
+    po.add_argument("--procs", type=int, default=12)
+    po.add_argument("--limit", type=int, help="only the first N wallets (testing)")
+    po.set_defaults(func=cmd_positions)
+    ck = sub.add_parser("checks", help="the daily data checks shown on the Status page: run them now, or --show the latest")
+    ck.add_argument("--db", type=Path, default=DEFAULT_DB)
+    ck.add_argument("--show", action="store_true")
+    ck.add_argument("--only", help="comma list of rows,counters,staleness,stream")
+    ck.set_defaults(func=cmd_checks)
     bt = sub.add_parser("bot", help="paper bot kill switch (the bot runs inside `live`)")
     bt.add_argument("--db", type=Path, default=DEFAULT_DB)
     g = bt.add_mutually_exclusive_group(required=True)

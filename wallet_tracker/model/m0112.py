@@ -1,4 +1,4 @@
-"""COPY-M0112: is copying this wallet safe, at what ratio, and how safe? (design: docs/COPY-M0112.md)
+"""COPY-M0112: is copying this wallet safe, at what ratio, and how safe? (design: docs/WALLET-TRACKER-DOCS.md, Part 1)
 
 Three layers, all computed from a wallet's fills and the resolution of its markets:
 1. Hard exclusions X1-X6: one failure removes the wallet whatever its other numbers.
@@ -42,7 +42,7 @@ MODEL = "COPY-M0112"
 METHOD = "corr"  # bot C's safe-fortnight weights: per-style correlation weights (ridge and one global set are trained for comparison)
 RULES_VERSION = 4  # bump when an exclusion changes: stored wallets are re-judged (4: X and Y information only, 28 Nov 2026)
 FEATURE_VERSION = 4  # bump when a feature or the label changes: snapshots are then rebuilt (4: trajectory indicators, 28 Nov 2026)
-# Slippage the model assumes for a copy, per share, on every buy and sell (27 Nov 2026). Research (docs/COPY-M0112-PnL-research.md,
+# Slippage the model assumes for a copy, per share, on every buy and sell (27 Nov 2026). Research (docs/WALLET-TRACKER-DOCS.md, Part 2,
 # section 2): the copy's return moves ~1.7 pts per cent of slippage, so this one number decides more than any indicator. The
 # paper bots measure the real figure against the live book; until 1-2 weeks of their fills say otherwise, 1c: above the
 # ~0.1c measured so far (small sample, no queue competition), well under the 3c that made every price style lose on paper.
@@ -83,7 +83,7 @@ X6_DAYS = 15
 
 
 # Shown, never exclude (28 Nov 2026): judged on a wallet's whole history, the model's best picks that failed X (hedging)
-# or Y (sold under 95c) were still copied at a profit 90-95% of the time (docs/COPY-M0112-PnL-research.md). D, B and R stay hard.
+# or Y (sold under 95c) were still copied at a profit 90-95% of the time (docs/WALLET-TRACKER-DOCS.md, Part 2). D, B and R stay hard.
 INFO_RULES = {"X", "Y"}
 
 
@@ -183,7 +183,7 @@ def _slope_r2(ys: list[float]) -> tuple[float | None, float | None]:
 
 
 def trajectory(fills_t: list[Fill], ps: list[Position], t: int, start_ts: int | None, created: int | None) -> dict:
-    """How the wallet's own results and activity moved over time, before t (research 28 Nov 2026, docs/COPY-M0112-PnL-research.md):
+    """How the wallet's own results and activity moved over time, before t (research 28 Nov 2026, docs/WALLET-TRACKER-DOCS.md, Part 2):
     realized PnL over 7-60 days, the weekly PnL curve (run of profitable weeks, losses before it), daily consistency,
     activity and its trend, win rate and its trend, wallet age and the lag from creation to the first trade."""
     e: dict[str, float | None] = {}
@@ -832,7 +832,7 @@ def predict_return(rm: dict, features: dict) -> dict:
 # Two gradient-boosted tree models read every indicator of a wallet's history together, the trajectory included:
 # the chance that copying it for the next 14 days ends in profit, and the typical copy return per $ (median, so a few huge
 # wins do not drive it). A third gives the typical $ result at the bankroll. Ranked by chance x return. On unseen weeks
-# (docs/COPY-M0112-PnL-research.md) the top 25 each week were copied at a profit 87% of the time, against 78% for the percentile model.
+# (docs/WALLET-TRACKER-DOCS.md, Part 2) the top 25 each week were copied at a profit 87% of the time, against 78% for the percentile model.
 
 GBM_PARAMS = {"max_iter": 200, "learning_rate": 0.05, "max_leaf_nodes": 15, "l2_regularization": 1.0}
 REASONS = 6  # indicators shown per wallet: the ones that moved its chance of profit most

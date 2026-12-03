@@ -29,6 +29,7 @@ export default function Layout() {
             <NavLink to="/wallets" className="navlink">All wallets</NavLink>
             <NavLink to="/brackets" className="navlink">Bet size × price</NavLink>
             <NavLink to="/bands" className="navlink">Copy bands</NavLink>
+            <NavLink to="/status" className="navlink">Status</NavLink>
           </nav>
           <div className="spacer" />
           {progress && <span className="small mono topbar-progress" title={progress}>{progress}</span>}
