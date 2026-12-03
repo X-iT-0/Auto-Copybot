@@ -10,3 +10,6 @@ node_modules/
 __pycache__/
 .pytest_cache/
 .ruff_cache/
+
+# server-move bundles (python -m wallet_tracker export)
+export/

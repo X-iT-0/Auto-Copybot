@@ -405,6 +405,21 @@ def cmd_positions(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_export(args: argparse.Namespace) -> int:
+    """A compact bundle of data/ for another server (wallet_tracker/migrate.py)."""
+    from .migrate import export
+
+    export(args.db.parent, args.out, procs=args.procs, skip_histories=args.skip_histories)
+    return 0
+
+
+def cmd_restore(args: argparse.Namespace) -> int:
+    from .migrate import restore
+
+    restore(args.bundle, args.db.parent, procs=args.procs)
+    return 0
+
+
 def cmd_checks(args: argparse.Namespace) -> int:
     """The daily data checks (Part 5, step 6). refresh runs them once a day; this runs them now, or shows the latest."""
     from .history.checks import CHECKS, Checks, run_all
@@ -577,6 +592,17 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--kill", action="store_true", help="stop all new orders")
     g.add_argument("--unkill", dest="kill", action="store_false", help="allow orders again")
     bt.set_defaults(func=cmd_bot)
+    ex = sub.add_parser("export", help="write a compact bundle of data/ for another server (reads data/ only; services keep running)")
+    ex.add_argument("--db", type=Path, default=DEFAULT_DB)
+    ex.add_argument("--out", type=Path, required=True, help="bundle folder (new or empty)")
+    ex.add_argument("--procs", type=int, default=12)
+    ex.add_argument("--skip-histories", action="store_true", help="leave out history_full.db (testing)")
+    ex.set_defaults(func=cmd_export)
+    rt = sub.add_parser("restore", help="rebuild data/ from an export bundle (never overwrites existing files)")
+    rt.add_argument("--db", type=Path, default=DEFAULT_DB)
+    rt.add_argument("--from", dest="bundle", type=Path, required=True)
+    rt.add_argument("--procs", type=int, default=12)
+    rt.set_defaults(func=cmd_restore)
     ac = sub.add_parser("account", help="the web UI's sign-in account (data/auth.db)")
     ac.add_argument("--db", type=Path, default=DEFAULT_DB)
     ac.add_argument("--reset", action="store_true", help="delete the account (forgotten password); the next visit to the UI creates a new one")
